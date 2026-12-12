@@ -2,8 +2,11 @@ import {
 	type Change,
 	center,
 	type Part,
+	rotationPoint,
 	type Vec,
 } from "../../../shared/schemas/scene";
+
+export const emptySource = 'units("mm")\n';
 
 export class StudioError extends Error {
 	constructor(
@@ -19,6 +22,16 @@ export class StudioError extends Error {
 // expressions and repeated assignments stay in the source editor.
 const scalar =
 	/^(\s*[a-zA-Z]\w{0,63}\s*=\s*)(-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(\s*(?:#[^\r\n]*)?\r?)$/;
+
+function codeOnLine(line: string) {
+	return line.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#.*/g, " ");
+}
+
+function identifiersIn(source: string) {
+	return new Set(
+		source.split("\n").flatMap((line) => codeOnLine(line).match(/\w+/g) ?? []),
+	);
+}
 function scalarLines(source: string) {
 	const lines = source.split("\n");
 	const assignments = new Map<string, number | null>();
@@ -26,7 +39,7 @@ function scalarLines(source: string) {
 	lines.forEach((line, i) => {
 		// Ignore keywords inside calls, tuples, and lists. A second assignment
 		// after a semicolon still disqualifies an otherwise editable parameter.
-		const code = line.replace(/"[^"]*"|'[^']*'|#.*/g, "");
+		const code = codeOnLine(line);
 		for (const statement of code.split(";")) {
 			if (depth === 0) {
 				const name = /^\s*([a-zA-Z]\w*)\s*=/.exec(statement)?.[1];
@@ -67,7 +80,19 @@ function coords(v: number[]) {
 export function modify(
 	source: string,
 	parts: Record<string, Part>,
-	op: Exclude<Change, { type: "restore" }>,
+	op: Exclude<
+		Change,
+		{
+			type:
+				| "restore"
+				| "constraints"
+				| "pivot"
+				| "new"
+				| "reorder"
+				| "undo"
+				| "redo";
+		}
+	>,
 ) {
 	const append = (line: string, label: string, focus?: string) => ({
 		source: `${source.trimEnd()}\n${line}\n`,
@@ -94,24 +119,34 @@ export function modify(
 			};
 		}
 		case "add": {
-			const expr = {
-				box: "box(24, 24, 24)",
-				cyl: "cyl(12, 24, segs=48)",
-				sphere: "sphere(12)",
-			}[op.shape];
+			const identifiers = identifiersIn(source);
 			let n = 1;
-			const identifiers = new Set(source.match(/\w+/g));
 			while (identifiers.has(op.shape + n)) n++;
-			const name = op.shape + n;
-			const x =
-				Math.max(...Object.values(parts).map((p) => p.bbox_max[0])) + 17;
+			const name = op.name ?? `${op.shape}${n}`;
+			if (identifiers.has(name))
+				throw new StudioError(`既に使われている名前です: ${name}`);
+			const size = op.sizeMm ?? [24, 24, 24];
+			const [width, depth, height] = size;
+			const scale =
+				op.shape === "box"
+					? null
+					: op.shape === "cyl"
+						? [1, depth / width, 1]
+						: [1, depth / width, height / width];
+			const expr = {
+				box: `box(${coords(size)})`,
+				cyl: `cyl(${coords([width / 2, height])}, segs=48)`,
+				sphere: `sphere(${coords([width / 2])})`,
+			}[op.shape];
+			const x = Object.keys(parts).length
+				? Math.max(...Object.values(parts).map((p) => p.bbox_max[0])) + 17
+				: 0;
+			const at = op.atMm ?? [x, 0, height / 2];
+			const resize = scale?.some((f) => f !== 1)
+				? ` | scale(${coords(scale)})`
+				: "";
 			return append(
-				name +
-					" = " +
-					expr +
-					" | move(" +
-					coords([x, 0, 12]) +
-					") | color(0.53,0.64,0.85)",
+				`${name} = ${expr}${resize} | move(${coords(at)}) | color(0.53,0.64,0.85)`,
 				`${name} を追加`,
 				name,
 			);
@@ -123,8 +158,64 @@ export function modify(
 			const name = op.part;
 			if (op.type === "remove")
 				return append(`del("${name}")`, `${name} を削除`);
+			if (op.type === "rename") {
+				if (identifiersIn(source).has(op.name))
+					throw new StudioError(`既に使われている名前です: ${op.name}`);
+				return append(
+					`${op.name} = ${name}\ndel("${name}")`,
+					`${name} → ${op.name}`,
+					op.name,
+				);
+			}
 			const update = (fn: string, label: string) =>
 				append(`${name} = ${name} | ${fn}`, `${name} ${label}`, name);
+			switch (op.type) {
+				case "boolean": {
+					if (name === op.tool || !Object.hasOwn(parts, op.tool))
+						throw new StudioError("加工に使う別の部品を選んでください");
+					const tail = op.keepTool ? "" : `\ndel("${op.tool}")`;
+					return append(
+						`${name} = ${name} | ${op.operation}(${op.tool})${tail}`,
+						`${name} をブーリアン加工`,
+						name,
+					);
+				}
+				case "bevel":
+					return update(
+						`bevel(${op.edges}, ${op.widthMm}, segs=${op.segs})`,
+						"を面取り",
+					);
+				case "shell":
+					return update(
+						`shell(${op.wallMm}, open_top=${op.openTop})`,
+						"を中空化",
+					);
+				case "array":
+					return update(
+						`array(${op.count}, step=(${coords(op.stepMm)}))`,
+						"を配列",
+					);
+				case "mirror":
+					return update(`mirror(${op.axis})`, "を反転");
+				case "extrude":
+					return update(`extrude(${op.face}, ${op.distanceMm})`, "を押し出し");
+				case "inset":
+					return update(
+						`inset(${op.face}, ${op.widthMm}, depth=${op.depthMm})`,
+						"を差し込み",
+					);
+				case "align":
+					return update(
+						`align(${op.axis}, ${op.anchor}, ${op.valueMm})`,
+						"を整列",
+					);
+				case "section":
+					return append(
+						`section(${name}, ${op.zMm})`,
+						`${name} の断面を計測`,
+						name,
+					);
+			}
 			if (op.type === "translate")
 				return update(`move(${coords(op.deltaMm)})`, "を移動");
 			if (op.type === "color") {
@@ -133,7 +224,12 @@ export function modify(
 				);
 				return update(`color(${coords(rgb)})`, "の色を変更");
 			}
-			const pivot: Vec = center(part);
+			if (op.type === "rotate" && op.pivot === "bottom" && !part.bottomCenter)
+				throw new StudioError("下端の支点を計測できません");
+			const pivot: Vec =
+				op.type === "rotate"
+					? rotationPoint(part, op.pivot ?? "center")
+					: center(part);
 			const fn =
 				op.type === "rotate"
 					? `rot(${coords(op.degrees)})`

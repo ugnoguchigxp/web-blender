@@ -2,8 +2,15 @@ import { z } from "zod";
 
 const number = z.number().min(-1e6).max(1e6);
 const vec = z.tuple([number, number, number]);
+const dimension = number.positive();
+const size = z.tuple([dimension, dimension, dimension]);
+const axis = z.enum(["x", "y", "z"]);
 const name = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/);
+export const partId = z.string().regex(/^part-[1-9]\d*-[a-zA-Z]\w{0,63}$/);
+const partRef = z.union([name, partId]);
 const revision = z.int().positive();
+export const rotationPivot = z.enum(["center", "bottom", "origin"]);
+export type RotationPivot = z.infer<typeof rotationPivot>;
 export const sourceText = z
 	.string()
 	.min(1)
@@ -15,56 +22,145 @@ export const expectations = z
 		z.discriminatedUnion("kind", [
 			z.strictObject({
 				kind: z.literal("size"),
-				part: name,
+				part: partRef,
 				mm: vec,
 				toleranceMm: number.nonnegative(),
 			}),
-			z.strictObject({ kind: z.literal("contact"), a: name, b: name }),
+			z.strictObject({ kind: z.literal("contact"), a: partRef, b: partRef }),
 			z.strictObject({
 				kind: z.literal("slope"),
-				part: name,
+				part: partRef,
 				axis: z.enum(["x", "y"]),
 				zMm: z.tuple([number, number]).refine(([a, b]) => b > a),
 				degrees: number.min(-90).max(90),
 				toleranceDeg: number.nonnegative(),
 			}),
+			z.strictObject({
+				kind: z.literal("section"),
+				part: partRef,
+				zMm: number,
+				loops: z.int().nonnegative(),
+			}),
 		]),
 	)
 	.max(32);
-export const change = z.discriminatedUnion("type", [
-	z.strictObject({ type: z.literal("replace"), source: sourceText }),
-	z.strictObject({ type: z.literal("restore"), revision }),
+const geometryChanges = [
+	z.strictObject({
+		type: z.literal("add"),
+		shape: z.enum(["box", "cyl", "sphere"]),
+		name: name.optional(),
+		sizeMm: size.optional(),
+		atMm: vec.optional(),
+	}),
+	z.strictObject({ type: z.literal("remove"), part: partRef }),
+	z.strictObject({ type: z.literal("rename"), part: partRef, name }),
+	z.strictObject({ type: z.literal("translate"), part: partRef, deltaMm: vec }),
+	z.strictObject({
+		type: z.literal("rotate"),
+		part: partRef,
+		degrees: vec,
+		pivot: rotationPivot.optional(),
+	}),
+	z.strictObject({
+		type: z.literal("scale"),
+		part: partRef,
+		factors: vec.refine((v) => v.every((n) => n > 0)),
+	}),
+	z.strictObject({
+		type: z.literal("color"),
+		part: partRef,
+		hex: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+	}),
+	z.strictObject({
+		type: z.literal("boolean"),
+		part: partRef,
+		tool: partRef,
+		operation: z.enum(["cut", "add", "intersect"]),
+		keepTool: z.boolean().optional(),
+	}),
+	z.strictObject({
+		type: z.literal("bevel"),
+		part: partRef,
+		edges: z.enum(["vertical", "all", "top_rim"]),
+		widthMm: dimension,
+		segs: z.int().min(1).max(32),
+	}),
+	z.strictObject({
+		type: z.literal("shell"),
+		part: partRef,
+		wallMm: dimension,
+		openTop: z.boolean(),
+	}),
+	z.strictObject({
+		type: z.literal("array"),
+		part: partRef,
+		count: z.int().min(2).max(64),
+		stepMm: vec,
+	}),
+	z.strictObject({ type: z.literal("mirror"), part: partRef, axis }),
+	z.strictObject({
+		type: z.literal("extrude"),
+		part: partRef,
+		face: z.enum(["top", "bottom", "front", "back", "left", "right"]),
+		distanceMm: number,
+	}),
+	z.strictObject({
+		type: z.literal("inset"),
+		part: partRef,
+		face: z.enum(["top", "bottom", "front", "back", "left", "right"]),
+		widthMm: dimension,
+		depthMm: number,
+	}),
+	z.strictObject({
+		type: z.literal("align"),
+		part: partRef,
+		axis,
+		anchor: z.enum(["min", "center", "max"]),
+		valueMm: number,
+	}),
+	z.strictObject({ type: z.literal("section"), part: partRef, zMm: number }),
+] as const;
+export type GeometryChange = z.infer<(typeof geometryChanges)[number]>;
+export const proposalChange = z.discriminatedUnion("type", [
+	...geometryChanges,
+	z.strictObject({
+		type: z.literal("replace"),
+		source: sourceText,
+		renames: z.record(partRef, name).optional(),
+	}),
+	z.strictObject({
+		type: z.literal("reorder"),
+		from: z.int().nonnegative(),
+		to: z.int().nonnegative(),
+	}),
 	z.strictObject({
 		type: z.literal("params"),
 		values: z.record(name, number).refine((v) => Object.keys(v).length > 0),
 	}),
 	z.strictObject({
-		type: z.literal("add"),
-		shape: z.enum(["box", "cyl", "sphere"]),
+		type: z.literal("pivot"),
+		part: partRef,
+		pivot: rotationPivot,
 	}),
-	z.strictObject({ type: z.literal("remove"), part: name }),
-	z.strictObject({ type: z.literal("translate"), part: name, deltaMm: vec }),
-	z.strictObject({ type: z.literal("rotate"), part: name, degrees: vec }),
-	z.strictObject({
-		type: z.literal("scale"),
-		part: name,
-		factors: vec.refine((v) => v.every((n) => n > 0)),
-	}),
-	z.strictObject({
-		type: z.literal("color"),
-		part: name,
-		hex: z.string().regex(/^#[0-9a-fA-F]{6}$/),
-	}),
+]);
+export const change = z.discriminatedUnion("type", [
+	...proposalChange.options,
+	z.strictObject({ type: z.literal("restore"), revision }),
+	z.strictObject({ type: z.literal("new") }),
+	z.strictObject({ type: z.literal("undo") }),
+	z.strictObject({ type: z.literal("redo") }),
+	z.strictObject({ type: z.literal("constraints"), checks: expectations }),
 ]);
 export const edit = z.strictObject({
 	baseRevision: revision,
 	actor: z.enum(["web", "cli"]),
 	change,
 	expectations: expectations.default([]),
+	scope: z.array(partRef).min(1).max(256).optional(),
 });
 export const select = z.strictObject({
 	baseRevision: revision,
-	part: name.nullable(),
+	part: partRef.nullable(),
 });
 export type Change = z.infer<typeof change>;
 export type Edit = z.infer<typeof edit>;
@@ -80,11 +176,29 @@ export type Part = {
 	non_manifold_edges: number;
 	boundary_edges: number;
 	components: number;
+	bottomCenter?: Vec;
+};
+export type Section = {
+	part: string;
+	zMm: number;
+	loops: number | null;
+	text: string | null;
+};
+export type PartDifference = {
+	id: string;
+	name: string;
+	previousName?: string;
+	kind: "added" | "removed" | "modified";
+	fields: Array<"name" | "position" | "shape" | "material" | "pivot">;
+	beforeSizeMm?: Vec;
+	afterSizeMm?: Vec;
 };
 export type Report = {
 	parts: Record<string, Part>;
 	warnings: string[];
 	queries: string[];
+	executionQueries?: string[];
+	sections?: Section[];
 	contacts: { a: string; b: string; kind: string; min_distance: number }[];
 	findings: {
 		code: string;
@@ -106,23 +220,39 @@ export type HistoryEntry = {
 	createdAt: string;
 };
 export type Scene = HistoryEntry & {
+	sceneId: string;
 	source: string;
 	sourceHash: string;
 	engine: string;
 	report: Report;
 	params: Record<string, number>;
 	selected: string | null;
+	partIds: Record<string, string>;
+	constraints: Checks;
+	pivots: Record<string, RotationPivot>;
+	differences: PartDifference[];
+	steps: GeometryChange[];
+	undoRevision: number | null;
+	redoRevision: number | null;
 	history: HistoryEntry[];
 };
 export type Signal = {
+	sceneId: string;
 	revision: number;
 	selected: string | null;
 	busy: string | null;
 	error?: string;
+	candidateVersion?: number;
 };
 
 export function center(part: Part): Vec {
 	return ([0, 1, 2] as const).map(
 		(i) => (part.bbox_min[i] + part.bbox_max[i]) / 2,
 	) as Vec;
+}
+
+export function rotationPoint(part: Part, pivot: RotationPivot): Vec {
+	if (pivot === "origin") return [0, 0, 0];
+	if (pivot === "bottom" && part.bottomCenter) return part.bottomCenter;
+	return center(part);
 }

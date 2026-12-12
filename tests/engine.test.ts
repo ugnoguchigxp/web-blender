@@ -1,7 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { modify, parameters } from "../api/modules/scene/document";
 import { evaluate } from "../api/modules/scene/engine";
+import { createEngineProcesses } from "../api/modules/scene/engine-process";
 import { expectations } from "../shared/schemas/scene";
+
+// This suite runs the real geometry subprocess several times per test.
+setDefaultTimeout(30_000);
 
 const source = await Bun.file("examples/stand.forma").text();
 const checks = expectations.parse(await Bun.file("examples/stand.json").json());
@@ -110,4 +114,60 @@ test("only top-level scalar assignments are exposed, even with multiline keyword
 	expect(() =>
 		modify(source, {}, { type: "params", values: { segs: 6 } }),
 	).toThrow();
+});
+
+test("a section is remeasured after the source moves the part", async () => {
+	const tray = await Bun.file("examples/tray.forma").text();
+	const initial = await evaluate(tray);
+	const edit = modify(tray, initial.report.parts, {
+		type: "translate",
+		part: "tray",
+		deltaMm: [0, 0, 30],
+	});
+	const { report } = await evaluate(edit.source);
+	expect(report.parts.tray?.bbox_min[2]).toBe(30);
+	expect(report.queries).toHaveLength(1);
+	expect(report.queries[0]).toContain("loops=0 ");
+});
+
+test("a warm engine isolates geometry, errors and concurrent requests, then closes", async () => {
+	const processes = createEngineProcesses();
+	const tray = await Bun.file("examples/tray.forma").text();
+	try {
+		const original = await evaluate(source, checks, { processes });
+		await expect(
+			evaluate('units("mm")\nother = rest', [], { processes }),
+		).rejects.toThrow();
+		const [changed, again] = await Promise.all([
+			evaluate(tray, [], { processes }),
+			evaluate(source, checks, { processes }),
+		]);
+		expect(Object.keys(changed.report.parts)).toEqual(["tray"]);
+		expect(again.report).toEqual(original.report);
+		expect(again.glb).toEqual(original.glb);
+		expect(again.png).toEqual(original.png);
+		expect((await evaluate(source, checks, { processes })).report).toEqual(
+			original.report,
+		);
+	} finally {
+		await processes.close();
+	}
+	await expect(evaluate(source, checks, { processes })).rejects.toThrow("停止");
+});
+
+test("aborting an in-flight engine kills only its child and a later edit succeeds", async () => {
+	const processes = createEngineProcesses();
+	const stop = new AbortController();
+	try {
+		const job = processes.run(
+			{ source, steps: [], requested: [], allowEmpty: false, glb: "", png: "" },
+			stop.signal,
+		);
+		stop.abort();
+		await expect(job).rejects.toThrow("中断");
+		const result = await evaluate(source, checks, { processes });
+		expect(result.report.checks.every((c) => c.passed)).toBe(true);
+	} finally {
+		await processes.close();
+	}
 });

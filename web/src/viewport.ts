@@ -9,9 +9,12 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
 	type Change,
 	center,
+	rotationPoint,
 	type Scene,
 	type Vec,
 } from "../../shared/schemas/scene";
+
+import { pinned } from "./sceneLink";
 
 export type Mode = "select" | TransformControlsMode;
 const views = {
@@ -31,6 +34,26 @@ function clean(root: T.Object3D) {
 	});
 	root.removeFromParent();
 }
+
+async function loadGlb(url: string, signal: AbortSignal) {
+	const response = await fetch(pinned(url), {
+		signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+	});
+	if (!response.ok) throw new Error("GLB を取得できません");
+	const manager = new T.LoadingManager();
+	manager.setURLModifier((url) => {
+		if (!url.startsWith("blob:") && !url.startsWith("data:"))
+			throw new Error("外部参照を含む GLB");
+		return url;
+	});
+	const gltf = await new GLTFLoader(manager).parseAsync(
+		await response.arrayBuffer(),
+		"",
+	);
+	gltf.scene.rotation.x = Math.PI / 2;
+	gltf.scene.scale.setScalar(1000);
+	return gltf;
+}
 export function viewport(
 	canvas: HTMLCanvasElement,
 	actions: {
@@ -46,11 +69,19 @@ export function viewport(
 	});
 	renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 	renderer.shadowMap.enabled = true;
+	// The directional shadow is independent of the view camera.
+	renderer.shadowMap.autoUpdate = false;
 	const world = new T.Scene();
-	const camera = new T.PerspectiveCamera(32, 1, 0.01, 1e6);
+	const perspective = new T.PerspectiveCamera(32, 1, 0.01, 1e6);
+	const orthographic = new T.OrthographicCamera(-1, 1, 1, -1, 0.01, 1e6);
+	let camera: T.PerspectiveCamera | T.OrthographicCamera = perspective;
+	let aspect = 1;
 	camera.up.set(0, 0, 1);
 	camera.position.set(100, -180, 120);
-	const orbit = new OrbitControls(camera, canvas);
+	const orbit = new OrbitControls<T.PerspectiveCamera | T.OrthographicCamera>(
+		camera,
+		canvas,
+	);
 	orbit.enableDamping = true;
 	orbit.dampingFactor = 0.16;
 	const maker = new T.PMREMGenerator(renderer);
@@ -86,9 +117,18 @@ export function viewport(
 	world.add(pivot, helper);
 	let focus: string | null = null;
 	let root: T.Object3D | null = null;
+	let retiredRoot: T.Object3D | null = null;
+	let overlay: T.Object3D | null = null;
+	let overlayId = "";
+	let overlayRequest: AbortController | undefined;
 	let data: Scene | null = null;
 	let mode: Mode = "select";
 	let wire = false;
+	let translucent = false;
+	const originalMaterials = new WeakMap<
+		T.Material,
+		{ opacity: number; transparent: boolean; depthWrite: boolean }
+	>();
 	const nodes = new Map<string, T.Object3D>();
 	const edges = new Map<string, T.LineSegments[]>();
 	let held: { node: T.Object3D; parent: T.Object3D } | null = null;
@@ -96,10 +136,15 @@ export function viewport(
 	let drawnRevision = 0;
 	const names = new WeakMap<T.Object3D, string>();
 	let requestedRevision = 0;
+	let interactive = false;
 	let dragging = false;
 	let gesture: { part: string; revision: number; mode: Mode } | null = null;
 	const base = new V();
 	const bounds = new T.Box3();
+	const dimensions = new T.Box3Helper(new T.Box3(), new T.Color(0xffcd7d));
+	dimensions.visible = false;
+	world.add(dimensions);
+	let showDimensions = false;
 	const aim = new V();
 	let radius = 1;
 
@@ -121,7 +166,7 @@ export function viewport(
 		tool.axis = null;
 		tool.pointerUp(null);
 		resetPivot();
-		schedule();
+		updateShadows();
 	}
 	function configure() {
 		cancelGesture();
@@ -130,8 +175,20 @@ export function viewport(
 		tool.detach();
 		const part = focus && data?.report.parts[focus];
 		const node = focus ? nodes.get(focus) : undefined;
+		tool.enabled = interactive && mode !== "select" && !!node;
+		dimensions.visible = showDimensions && !!part;
+		if (part) {
+			dimensions.box.min.fromArray(part.bbox_min);
+			dimensions.box.max.fromArray(part.bbox_max);
+		}
 		if (part && node?.parent && mode !== "select") {
-			base.fromArray(center(part));
+			const id = data?.partIds[focus ?? ""];
+			const rotationPivot = id ? data?.pivots[id] : undefined;
+			base.fromArray(
+				mode === "rotate"
+					? rotationPoint(part, rotationPivot ?? "center")
+					: center(part),
+			);
 			resetPivot();
 			held = { node, parent: node.parent };
 			pivot.attach(node);
@@ -156,7 +213,7 @@ export function viewport(
 	});
 	tool.addEventListener("mouseUp", () => {
 		if (
-			!tool.enabled ||
+			!interactive ||
 			!gesture ||
 			!data ||
 			!focus ||
@@ -173,7 +230,7 @@ export function viewport(
 		const factors = pivot.scale.toArray();
 		// The preview is transient. Only the newly measured mesh becomes authoritative.
 		resetPivot();
-		schedule();
+		updateShadows();
 		if (mode === "translate" && delta.length() > 1e-5)
 			actions.edit(
 				{ type: mode, part: focus, deltaMm: delta.toArray() },
@@ -191,7 +248,7 @@ export function viewport(
 	};
 	const up = (e: PointerEvent) => {
 		if (
-			!tool.enabled ||
+			!interactive ||
 			e.button !== 0 ||
 			!data ||
 			dragging ||
@@ -222,10 +279,23 @@ export function viewport(
 		const dir = view
 			? new V(...views[view])
 			: camera.position.clone().sub(orbit.target);
-		const distance = (radius * 4.12) / Math.min(1, camera.aspect);
+		const distance = (radius * 4.12) / Math.min(1, aspect);
 		orbit.target.copy(aim);
 		camera.position.copy(aim).addScaledVector(dir.normalize(), distance);
+		if (camera === orthographic) orthographic.zoom = 1;
+		project();
 		orbit.update();
+	}
+	function project() {
+		perspective.aspect = aspect;
+		perspective.near = orthographic.near = radius * 0.001;
+		perspective.far = orthographic.far = radius * 500;
+		const halfHeight = (radius * 1.19) / Math.min(1, aspect);
+		orthographic.top = halfHeight;
+		orthographic.bottom = -halfHeight;
+		orthographic.left = -halfHeight * aspect;
+		orthographic.right = halfHeight * aspect;
+		camera.updateProjectionMatrix();
 	}
 	const resize = new ResizeObserver(() => {
 		const w = canvas.clientWidth,
@@ -235,14 +305,14 @@ export function viewport(
 		schedule();
 		// Keep the apparent size relative to the shorter edge, including a
 		// desktop viewport narrowed to phone width. Preserve direction and pan.
-		const aspect = w / h;
+		const nextAspect = w / h;
 		if (root) {
-			const ratio = Math.min(1, camera.aspect) / Math.min(1, aspect);
+			const ratio = Math.min(1, aspect) / Math.min(1, nextAspect);
 			camera.position.sub(orbit.target).multiplyScalar(ratio).add(orbit.target);
 			orbit.update();
 		}
-		camera.aspect = aspect;
-		camera.updateProjectionMatrix();
+		aspect = nextAspect;
+		project();
 	});
 	resize.observe(canvas);
 	let id = 0;
@@ -252,6 +322,12 @@ export function viewport(
 			id = 0;
 			orbit.update();
 			renderer.render(world, camera);
+			// The new scene can reuse the old materials' compiled shader programs.
+			if (retiredRoot) {
+				clean(retiredRoot);
+				retiredRoot = null;
+			}
+			canvas.dataset.candidate = overlayId;
 			if (
 				data &&
 				data.revision === requestedRevision &&
@@ -262,25 +338,153 @@ export function viewport(
 			}
 		});
 	}
+	function updateShadows() {
+		renderer.shadowMap.needsUpdate = true;
+		schedule();
+	}
 	orbit.addEventListener("change", schedule);
 	tool.addEventListener("change", schedule);
+	tool.addEventListener("objectChange", updateShadows);
 	schedule();
 
 	function shade() {
 		for (const node of nodes.values())
 			node.traverse((child) => {
-				if (child instanceof T.Mesh)
-					for (const m of [child.material].flat()) m.wireframe = wire;
+				if (!(child instanceof T.Mesh)) return;
+				for (const material of [child.material].flat()) {
+					material.wireframe = wire;
+					let original = originalMaterials.get(material);
+					if (!original) {
+						original = {
+							opacity: material.opacity,
+							transparent: material.transparent,
+							depthWrite: material.depthWrite,
+						};
+						originalMaterials.set(material, original);
+					}
+					material.opacity = translucent
+						? Math.min(original.opacity, 0.42)
+						: original.opacity;
+					material.transparent = translucent || original.transparent;
+					material.depthWrite = !translucent && original.depthWrite;
+				}
 			});
 	}
 	return {
 		frame,
 		cancelGesture,
+		projection(parallel: boolean) {
+			const next = parallel ? orthographic : perspective;
+			if (camera === next) return;
+			cancelGesture();
+			next.position.copy(camera.position);
+			next.quaternion.copy(camera.quaternion);
+			next.up.copy(camera.up);
+			camera = next;
+			orbit.object = camera;
+			tool.camera = camera;
+			project();
+			orbit.update();
+			schedule();
+		},
+		measure(on: boolean) {
+			if (showDimensions === on) return;
+			showDimensions = on;
+			configure();
+		},
+		snap(mm: number | null) {
+			tool.setTranslationSnap(mm);
+		},
+		transparency(on: boolean) {
+			if (translucent === on) return;
+			translucent = on;
+			shade();
+			schedule();
+		},
+		section(z: number | null) {
+			renderer.clippingPlanes =
+				z === null ? [] : [new T.Plane(new V(0, 0, -1), z)];
+			updateShadows();
+		},
+		context() {
+			const view = {
+				position: camera.position.toArray() as Vec,
+				target: orbit.target.toArray() as Vec,
+			};
+			if (!data || data.revision !== drawnRevision) return { view };
+			const capture = document.createElement("canvas");
+			const scale = Math.min(1, 512 / Math.max(canvas.width, canvas.height));
+			capture.width = Math.max(1, Math.floor(canvas.width * scale));
+			capture.height = Math.max(1, Math.floor(canvas.height * scale));
+			const context = capture.getContext("2d");
+			if (!context) return { view };
+			if (overlay) overlay.visible = false;
+			try {
+				renderer.render(world, camera);
+				context.fillStyle = "#353d4a";
+				context.fillRect(0, 0, capture.width, capture.height);
+				context.drawImage(canvas, 0, 0, capture.width, capture.height);
+				const image = capture.toDataURL("image/jpeg", 0.7);
+				return { view, image: image.length <= 120000 ? image : undefined };
+			} finally {
+				if (overlay) overlay.visible = true;
+				schedule();
+			}
+		},
+		async preview(id: string | null, changed: string[]) {
+			if (id && overlayId === id) return;
+			overlayRequest?.abort();
+			overlayRequest = undefined;
+			if (overlay) clean(overlay);
+			overlay = null;
+			overlayId = "";
+			schedule();
+			if (!id) return;
+			const request = new AbortController();
+			overlayRequest = request;
+			const { scene: model } = await loadGlb(
+				`/api/candidates/${id}/files/glb`,
+				request.signal,
+			);
+			if (request.signal.aborted) {
+				clean(model);
+				return;
+			}
+			const materials = new Set<T.Material>();
+			const meshes: T.Mesh[] = [];
+			model.traverse((o) => {
+				if (o instanceof T.Mesh) meshes.push(o);
+			});
+			for (const mesh of meshes) {
+				for (const material of [mesh.material].flat()) materials.add(material);
+				const name = mesh.userData.name ?? mesh.name;
+				mesh.visible = changed.includes(name) || changed.length === 0;
+				mesh.material = new T.MeshBasicMaterial({
+					color: 0x65ecc3,
+					transparent: true,
+					opacity: 0.22,
+					depthWrite: false,
+				});
+				mesh.add(
+					new T.LineSegments(
+						new T.EdgesGeometry(mesh.geometry, 24),
+						new T.LineBasicMaterial({ color: 0x8af7cc, depthTest: false }),
+					),
+				);
+			}
+			for (const material of materials) material.dispose();
+			overlay = model;
+			overlayId = id;
+			world.add(model);
+			schedule();
+		},
 		enable(on: boolean) {
 			if (!on) cancelGesture();
-			tool.enabled = on;
+			interactive = on;
+			tool.enabled = on && mode !== "select" && held !== null;
 		},
 		grid(on: boolean) {
+			if (grid.visible === on) return;
 			grid.visible = on;
 			schedule();
 		},
@@ -308,25 +512,12 @@ export function viewport(
 			if (requestedRevision === next.revision) return;
 			requestedRevision = next.revision;
 			cancelGesture();
+			interactive = false;
 			tool.enabled = false;
 			fetchController?.abort();
 			fetchController = new AbortController();
 			const { signal } = fetchController;
-			const response = await fetch(`/api/revisions/${next.revision}/glb`, {
-				signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
-			});
-			if (signal.aborted) return;
-			if (!response.ok) throw new Error("GLB を取得できません");
-			const manager = new T.LoadingManager();
-			manager.setURLModifier((url) => {
-				if (!url.startsWith("blob:") && !url.startsWith("data:"))
-					throw new Error("外部参照を含む GLB");
-				return url;
-			});
-			const gltf = await new GLTFLoader(manager).parseAsync(
-				await response.arrayBuffer(),
-				"",
-			);
+			const gltf = await loadGlb(`/api/revisions/${next.revision}/glb`, signal);
 			const model = gltf.scene;
 			if (signal.aborted) {
 				clean(model);
@@ -335,14 +526,13 @@ export function viewport(
 			const first = !root;
 			release();
 			tool.detach();
-			if (root) clean(root);
+			if (retiredRoot) clean(retiredRoot);
+			root?.removeFromParent();
+			retiredRoot = root;
 			nodes.clear();
 			edges.clear();
 			root = model;
 			data = next;
-			// GLB [x,z,-y] metres -> the source's right-handed Z-up millimetres.
-			model.rotation.x = Math.PI / 2;
-			model.scale.setScalar(1000);
 			world.add(model);
 			model.updateMatrixWorld(true);
 			// Loader-generated names may have suffixes, and a group can share a
@@ -381,6 +571,7 @@ export function viewport(
 				edges.set(name, lines);
 			}
 			bounds.setFromObject(model);
+			if (bounds.isEmpty()) bounds.set(new V(-12, -12, 0), new V(12, 12, 12));
 			bounds.getCenter(aim);
 			const previous = radius;
 			radius = Math.max(0.001, bounds.getSize(new V()).length() / 2);
@@ -405,9 +596,7 @@ export function viewport(
 				far: radius * 12,
 			});
 			key.shadow.camera.updateProjectionMatrix();
-			camera.near = radius * 0.001;
-			camera.far = radius * 500;
-			camera.updateProjectionMatrix();
+			project();
 			orbit.minDistance = radius * 0.06;
 			orbit.maxDistance = radius * 100;
 			if (
@@ -419,12 +608,16 @@ export function viewport(
 				frame(first ? "iso" : undefined);
 			shade();
 			configure();
+			updateShadows();
 		},
 		dispose() {
 			fetchController?.abort();
+			overlayRequest?.abort();
+			if (overlay) clean(overlay);
 			cancelGesture();
 			orbit.removeEventListener("change", schedule);
 			tool.removeEventListener("change", schedule);
+			tool.removeEventListener("objectChange", updateShadows);
 			cancelAnimationFrame(id);
 			canvas.removeEventListener("pointerdown", down, true);
 			canvas.removeEventListener("pointerup", up);
@@ -436,8 +629,10 @@ export function viewport(
 			tool.dispose();
 			orbit.dispose();
 			if (root) clean(root);
+			if (retiredRoot) clean(retiredRoot);
 			clean(grid);
 			clean(plane);
+			clean(dimensions);
 			key.shadow.dispose();
 			env.dispose();
 			renderer.dispose();

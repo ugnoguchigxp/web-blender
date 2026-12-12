@@ -1,28 +1,34 @@
-import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../api/app/hono";
 import { createDbRuntime } from "../api/db";
 import { runSqliteMigrations } from "../api/db/migrate-sqlite";
+import type { Assistant, Suggestion } from "../api/modules/scene/assistant";
+import { evaluate } from "../api/modules/scene/engine";
 import { studio } from "../api/modules/scene/service";
 import type { Change, Signal } from "../shared/schemas/scene";
+
+// Integration tests can evaluate several revisions before asserting the final state.
+setDefaultTimeout(30_000);
 
 const initial = await Bun.file("examples/stand.forma").text();
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	for (const finish of cleanup.splice(0).reverse()) await finish();
 });
-async function setup() {
+async function setup(assistant?: Assistant) {
 	const dir = await mkdtemp(join(tmpdir(), "wb-test-"));
 	cleanup.push(() => rm(dir, { recursive: true, force: true }));
 	const env = { databaseUrl: join(dir, "test.sqlite") };
-	expect((await runSqliteMigrations(env)).applied).toBe(1);
+	expect((await runSqliteMigrations(env)).applied).toBe(4);
 	expect((await runSqliteMigrations(env)).applied).toBe(0);
 	const db = createDbRuntime(env);
 	cleanup.push(() => db.close());
 	await db.checkReady();
-	const scene = await studio(db.client, initial);
+	const scene = await studio(db.client, initial, assistant);
 	const app = createApp(scene, "http://localhost");
 	const post = (path: string, body: unknown) =>
 		app.request(`/api/${path}`, {
@@ -211,7 +217,9 @@ test("migrations can start concurrently without applying a file twice", async ()
 		runSqliteMigrations(env),
 		runSqliteMigrations(env),
 	]);
-	expect(results.map((r) => r.applied).sort()).toEqual([0, 1]);
+	expect(results.map((r) => r.applied).reduce((total, r) => total + r, 0)).toBe(
+		4,
+	);
 });
 
 test("local responses have consistent headers, malformed input cannot mutate the model", async () => {
@@ -293,4 +301,590 @@ test("SSE sends current state on connection and releases subscriptions on discon
 	await reader.cancel();
 	await Promise.resolve();
 	expect(count).toBe(0);
+});
+
+test("a scoped edit detects collateral changes before saving", async () => {
+	const { post, scene } = await setup();
+	const checks = await Bun.file("examples/stand.json").json();
+	checks[0].mm[0] = 100;
+	const request = {
+		actor: "cli",
+		baseRevision: 1,
+		scope: ["base"],
+		expectations: checks,
+	};
+	const refused = await post("edit", {
+		...request,
+		change: { type: "params", values: { width: 100 } },
+	});
+	expect(refused.status).toBe(422);
+	const { detail } = await refused.json();
+	expect(
+		detail.outsideScope.map((part: { name: string }) => part.name).sort(),
+	).toEqual(["lip", "rest"]);
+	expect(scene.read().revision).toBe(1);
+	const refusedPivot = await post("edit", {
+		...request,
+		expectations: [],
+		change: { type: "pivot", part: "rest", pivot: "bottom" },
+	});
+	expect(refusedPivot.status).toBe(422);
+	expect((await refusedPivot.json()).detail.outsideScope).toMatchObject([
+		{ name: "rest", fields: ["pivot"] },
+	]);
+	expect(scene.read()).toMatchObject({ revision: 1, pivots: {} });
+	const accepted = await post("edit", {
+		...request,
+		change: {
+			type: "replace",
+			source: initial.replace("base = box(width,", "base = box(100,"),
+		},
+	});
+	expect(accepted.status).toBe(200);
+	const { report } = await accepted.json();
+	expect([
+		report.parts.base.size[0],
+		report.parts.rest.size[0],
+		report.parts.lip.size[0],
+	]).toEqual([100, 70, 70]);
+});
+
+test("a lower edge pivot preserves contact and follows later thickness edits", async () => {
+	const { post, scene } = await setup();
+	const checks = await Bun.file("examples/stand.json").json();
+	checks[3].degrees = 10;
+	const rotate = {
+		actor: "cli",
+		baseRevision: 1,
+		scope: ["rest"],
+		expectations: checks,
+		change: {
+			type: "rotate",
+			part: "rest",
+			degrees: [5, 0, 0],
+			pivot: "bottom",
+		},
+	};
+	const rejected = await post("edit", {
+		...rotate,
+		change: { ...rotate.change, pivot: "center" },
+	});
+	expect(rejected.status).toBe(422);
+	expect(scene.read().revision).toBe(1);
+	const success = await post("edit", rotate);
+	expect(success.status).toBe(200);
+	const first = await success.json();
+	expect(first.report.checks[3].actual).toBeCloseTo(10, 2);
+	expect(first.report.parts.rest.bbox_min[2]).toBeCloseTo(6, 4);
+	expect(first.report.parts.rest.bottomCenter).toEqual([0, 10, 6]);
+	checks[0].mm[2] = 8;
+	const thicker = await post("edit", {
+		actor: "web",
+		baseRevision: 2,
+		expectations: checks,
+		change: { type: "params", values: { floor: 8 } },
+	});
+	expect(thicker.status).toBe(200);
+	const result = await thicker.json();
+	expect(result.report.parts.rest.bbox_min[2]).toBeCloseTo(8, 4);
+	expect(result.report.parts.rest.bottomCenter).toEqual([0, 10, 8]);
+	expect(result.report.checks[3].actual).toBeCloseTo(10, 2);
+});
+
+test("persistent conditions and a part ID follow renaming, reopening, and restoration", async () => {
+	const { scene, post, env } = await setup();
+	const id = scene.read().partIds.rest;
+	const base = scene.read().partIds.base;
+	expect(id).toBe("part-1-rest");
+	const edit = async (change: unknown, status = 200) => {
+		const response = await post("edit", {
+			actor: "web",
+			baseRevision: scene.read().revision,
+			change,
+		});
+		expect(response.status).toBe(status);
+		return response.json();
+	};
+	await edit({
+		type: "constraints",
+		checks: [{ kind: "contact", a: base, b: id }],
+	});
+	await edit({ type: "pivot", part: id, pivot: "bottom" });
+	const before = scene.read().revision;
+	const renamed = await edit({ type: "rename", part: id, name: "back" });
+	expect(renamed.partIds.back).toBe(id);
+	expect(renamed.selected).toBe("back");
+	expect(renamed.constraints[0]).toEqual({ kind: "contact", a: base, b: id });
+	expect(renamed.report.checks[0].expected.b).toBe("back");
+	await edit({ type: "translate", part: id, deltaMm: [0, 0, 30] }, 422);
+	expect(scene.read().revision).toBe(before + 1);
+	const another = createDbRuntime(env);
+	try {
+		const reopened = await studio(another.client, initial);
+		expect(reopened.read()).toMatchObject({
+			selected: "back",
+			pivots: { [id ?? ""]: "bottom" },
+		});
+	} finally {
+		await another.close();
+	}
+	const restored = await edit({ type: "restore", revision: before });
+	expect(restored.partIds.rest).toBe(id);
+	expect(restored.selected).toBe("rest");
+	expect(restored.report.checks[0].passed).toBe(true);
+	await edit({ type: "constraints", checks: [] });
+	const moved = await edit({
+		type: "translate",
+		part: id,
+		deltaMm: [0, 0, 30],
+	});
+	expect(moved.report.isolated).toContain("rest");
+});
+
+test("scope compares mesh and material even when dimensions stay unchanged", async () => {
+	const { scene, post } = await setup();
+	for (const [operation, field] of [
+		["cut(cyl(2, 20), at=(20, -24, 11))", "shape"],
+		["color(1,0,0)", "material"],
+	] as const) {
+		const response = await post("edit", {
+			actor: "cli",
+			baseRevision: 1,
+			scope: ["base"],
+			change: {
+				type: "replace",
+				source: `${initial}\nlip=lip | ${operation}`,
+			},
+		});
+		expect(response.status).toBe(422);
+		const [difference] = (await response.json()).detail.outsideScope;
+		expect(difference.name).toBe("lip");
+		expect(difference.fields).toContain(field);
+		expect(difference.beforeSizeMm).toEqual(difference.afterSizeMm);
+		expect(scene.read().revision).toBe(1);
+	}
+});
+
+test("migration backfills IDs and keeps existing model files byte-for-byte", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "wb-old-"));
+	cleanup.push(() => rm(dir, { recursive: true, force: true }));
+	const env = { databaseUrl: join(dir, "legacy.sqlite") };
+	const legacy = new Database(env.databaseUrl);
+	const stored = await evaluate(initial);
+	const report = JSON.stringify(stored.report);
+	const withoutLip = JSON.stringify({
+		...stored.report,
+		parts: { base: stored.report.parts.base, rest: stored.report.parts.rest },
+	});
+	try {
+		legacy.run(await Bun.file("drizzle/0001_scene_revisions.sql").text());
+		legacy.run(
+			"CREATE TABLE hono_standard_schema_migrations (filename TEXT PRIMARY KEY, applied_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+		);
+		legacy.run(
+			"INSERT INTO hono_standard_schema_migrations (filename) VALUES ('0001_scene_revisions.sql')",
+		);
+		const insert = legacy.query(
+			"INSERT INTO scene_revisions (revision,actor,label,engine,source_hash,source,report,glb,png) VALUES (?,'studio','legacy',?,?,?,?,?,?)",
+		);
+		for (const [i, oldReport] of [report, report, withoutLip, report].entries())
+			insert.run(
+				i + 1,
+				stored.engine,
+				stored.sourceHash,
+				initial,
+				oldReport,
+				stored.glb,
+				stored.png,
+			);
+	} finally {
+		legacy.close();
+	}
+	expect((await runSqliteMigrations(env)).applied).toBe(3);
+	const db = createDbRuntime(env);
+	cleanup.push(() => db.close());
+	const scene = await studio(db.client, initial);
+	expect(scene.read().partIds).toEqual({
+		base: "part-1-base",
+		rest: "part-1-rest",
+		lip: "part-4-lip",
+	});
+	expect(scene.file(1, "glb")).toEqual(stored.glb);
+	expect(scene.file(4, "png")).toEqual(stored.png);
+});
+
+async function settled(
+	app: Awaited<ReturnType<typeof setup>>["app"],
+	id: string,
+) {
+	const deadline = Date.now() + 12_000;
+	for (;;) {
+		const response = await app.request(`/api/candidates/${id}`);
+		expect(response.status).toBe(200);
+		const candidate = await response.json();
+		if (candidate.status !== "running") return candidate;
+		if (Date.now() >= deadline) throw new Error("Candidate did not finish");
+		await Bun.sleep(20);
+	}
+}
+
+test("a candidate never changes the head until its exact artifacts are adopted once", async () => {
+	const { app, post, scene } = await setup();
+	const id = crypto.randomUUID();
+	const request = {
+		id,
+		baseRevision: 1,
+		actor: "cli",
+		change: { type: "params", values: { angle: 20 } },
+	};
+	expect((await post("candidates", request)).status).toBe(202);
+	const ready = await settled(app, id);
+	expect(ready.status).toBe("ready");
+	expect(scene.read().revision).toBe(1);
+	expect((await post("candidates", request)).status).toBe(202);
+	expect(
+		(
+			await post("candidates", {
+				...request,
+				change: { type: "params", values: { angle: 22 } },
+			})
+		).status,
+	).toBe(409);
+	expect(
+		(await post(`candidates/${id}/adopt`, { hash: "1".repeat(64) })).status,
+	).toBe(409);
+	const glb = await (
+		await app.request(`/api/candidates/${id}/files/glb`)
+	).arrayBuffer();
+	const results = await Promise.all(
+		[1, 2].map(() => post(`candidates/${id}/adopt`, { hash: ready.hash })),
+	);
+	expect(results.map((r) => r.status)).toEqual([200, 200]);
+	for (const response of results)
+		expect((await response.json()).revision).toBe(2);
+	expect(scene.read().revision).toBe(2);
+	expect(scene.read().params.angle).toBe(20);
+	expect(
+		await (await app.request("/api/revisions/2/glb")).arrayBuffer(),
+	).toEqual(glb);
+});
+
+test("invalid and cancelled candidates cannot commit; stale ones can be reevaluated", async () => {
+	const { app, post, scene } = await setup();
+	const id = crypto.randomUUID();
+	const request = {
+		id,
+		baseRevision: 1,
+		actor: "cli",
+		change: { type: "params", values: { width: 100 } },
+		scope: ["base"],
+	};
+	expect((await post("candidates", request)).status).toBe(202);
+	const invalid = await settled(app, id);
+	expect(invalid.status).toBe("invalid");
+	expect(
+		invalid.outsideScope.map((d: { name: string }) => d.name).sort(),
+	).toEqual(["lip", "rest"]);
+	expect(
+		(await post(`candidates/${id}/adopt`, { hash: invalid.hash })).status,
+	).toBe(422);
+	const cancelled = crypto.randomUUID();
+	await post("candidates", { ...request, id: cancelled });
+	expect((await post(`candidates/${cancelled}/cancel`, {})).status).toBe(200);
+	expect((await settled(app, cancelled)).status).toBe("cancelled");
+	expect(scene.read().revision).toBe(1);
+
+	const earlier = crypto.randomUUID();
+	await post("candidates", {
+		...request,
+		id: earlier,
+		scope: ["rest"],
+		change: { type: "params", values: { angle: 18 } },
+	});
+	const ready = await settled(app, earlier);
+	expect(ready.status).toBe("ready");
+	expect(
+		(
+			await post("edit", {
+				actor: "web",
+				baseRevision: 1,
+				change: { type: "color", part: "base", hex: "#243244" },
+			})
+		).status,
+	).toBe(200);
+	expect(
+		(await post(`candidates/${earlier}/adopt`, { hash: ready.hash })).status,
+	).toBe(409);
+	const current = crypto.randomUUID();
+	expect(
+		(
+			await post(`candidates/${earlier}/rebase`, {
+				id: current,
+				baseRevision: 2,
+			})
+		).status,
+	).toBe(202);
+	const latest = await settled(app, current);
+	expect(latest.status).toBe("ready");
+	expect(latest.baseRevision).toBe(2);
+	expect(scene.read().revision).toBe(2);
+	expect((await settled(app, earlier)).hash).toBe(ready.hash);
+	expect((await post(`candidates/${current}/discard`, {})).status).toBe(200);
+	expect(
+		(await post(`candidates/${current}/adopt`, { hash: latest.hash })).status,
+	).toBe(409);
+	expect(scene.read().revision).toBe(2);
+});
+
+test("LLM candidates keep the captured part and retry after changes outside that part", async () => {
+	const captured: string[] = [];
+	const assistant: Assistant = {
+		model: "test-model",
+		async suggest({ request, feedback }): Promise<Suggestion> {
+			captured.push(request.selectedId ?? "");
+			if (!feedback)
+				return {
+					change: { type: "params", values: { width: 100 } },
+					expectations: [],
+				};
+			const { outsideScope } = feedback as {
+				outsideScope: Array<{ name: string }>;
+			};
+			expect(outsideScope.map((d) => d.name).sort()).toEqual(["base", "lip"]);
+			return {
+				change: { type: "params", values: { angle: 10 } },
+				expectations: [],
+			};
+		},
+	};
+	const { scene, app, post } = await setup(assistant);
+	const id = crypto.randomUUID(),
+		selectedId = scene.read().partIds.rest;
+	if (!selectedId) throw new Error("No rest part ID");
+	const request = {
+		id,
+		baseRevision: 1,
+		selectedOnly: true,
+		selectedId,
+		prompt: "この板を起こして",
+	};
+	expect((await post("assistant", request)).status).toBe(202);
+	scene.select(1, "base");
+	const candidate = await settled(app, id);
+	expect(candidate.status).toBe("ready");
+	expect(candidate.selectedId).toBe(selectedId);
+	expect(captured).toEqual([selectedId, selectedId]);
+	expect(scene.read().revision).toBe(1);
+	expect(
+		(await post(`candidates/${id}/adopt`, { hash: candidate.hash })).status,
+	).toBe(200);
+	expect(scene.read().selected).toBe("base");
+	expect(scene.read().params.angle).toBe(10);
+});
+
+test("stopping generation aborts the provider and never writes a revision", async () => {
+	const { resolve, promise } = Promise.withResolvers<void>();
+	const { scene, app, post } = await setup({
+		model: "test-model",
+		async suggest(_input, signal) {
+			resolve();
+			await Bun.sleep(1);
+			await new Promise<void>((_, reject) => {
+				if (signal.aborted) reject(signal.reason);
+				else
+					signal.addEventListener("abort", () => reject(signal.reason), {
+						once: true,
+					});
+			});
+			throw new Error("The aborted provider cannot return an edit");
+		},
+	});
+	const id = crypto.randomUUID();
+	const response = await post("assistant", {
+		id,
+		baseRevision: 1,
+		selectedId: null,
+		selectedOnly: false,
+		prompt: "案を作る",
+	});
+	expect(response.status).toBe(202);
+	await promise;
+	expect((await post(`candidates/${id}/cancel`, {})).status).toBe(200);
+	expect((await settled(app, id)).status).toBe("cancelled");
+	expect(scene.read().revision).toBe(1);
+});
+
+test("undo and redo create revisions and a new edit clears the redo branch", async () => {
+	const { scene, post } = await setup();
+	const edit = async (change: unknown, status = 200) => {
+		const response = await post("edit", {
+			actor: "web",
+			baseRevision: scene.read().revision,
+			change,
+		});
+		expect(response.status).toBe(status);
+		return response.json();
+	};
+	expect(scene.read().undoRevision).toBeNull();
+	const initialGlb = scene.file(1, "glb");
+	await edit({ type: "params", values: { angle: 20 } });
+	await edit({ type: "params", values: { angle: 25 } });
+	const undone = await edit({ type: "undo" });
+	expect(undone).toMatchObject({
+		revision: 4,
+		redoRevision: 3,
+		params: { angle: 20 },
+	});
+	expect((await edit({ type: "undo" })).params.angle).toBe(15);
+	expect((await edit({ type: "redo" })).params.angle).toBe(20);
+	expect((await edit({ type: "redo" })).params.angle).toBe(25);
+	await edit({ type: "undo" });
+	await edit({ type: "params", values: { angle: 30 } });
+	await edit({ type: "redo" }, 409);
+	expect(scene.read().params.angle).toBe(30);
+	expect(scene.file(1, "glb")).toEqual(initialGlb);
+});
+
+test("reordering two independent operations saves the recipe and its verified geometry", async () => {
+	const { scene, post } = await setup();
+	const run = async (change: unknown) => {
+		const response = await post("edit", {
+			actor: "web",
+			baseRevision: scene.read().revision,
+			change,
+		});
+		expect(response.status).toBe(200);
+	};
+	await run({ type: "new" });
+	expect(scene.read().report.parts).toEqual({});
+	await run({
+		type: "add",
+		shape: "box",
+		name: "box",
+		sizeMm: [20, 18, 16],
+		atMm: [0, 0, 8],
+	});
+	await run({
+		type: "bevel",
+		part: "box",
+		edges: "vertical",
+		widthMm: 2,
+		segs: 4,
+	});
+	await run({
+		type: "align",
+		part: "box",
+		axis: "z",
+		anchor: "min",
+		valueMm: 3,
+	});
+	const before = scene.read();
+	await run({ type: "reorder", from: 2, to: 1 });
+	expect(scene.read().steps.map((step) => step.type)).toEqual([
+		"add",
+		"align",
+		"bevel",
+	]);
+	expect(scene.read().sourceHash).not.toBe(before.sourceHash);
+	expect(scene.read().report.parts.box?.bbox_min[2]).toBeCloseTo(3, 8);
+	expect(scene.read().partIds.box).toBe(before.partIds.box);
+});
+
+test("successive translations only report a position change", async () => {
+	const { post, scene } = await setup();
+	for (const dx of [4, -2]) {
+		const response = await post("edit", {
+			actor: "web",
+			baseRevision: scene.read().revision,
+			scope: ["lip"],
+			change: { type: "translate", part: "lip", deltaMm: [dx, 0, 0] },
+		});
+		expect(response.status).toBe(200);
+		expect((await response.json()).differences).toMatchObject([
+			{ name: "lip", fields: ["position"] },
+		]);
+	}
+	expect(scene.read().report.parts.lip?.bbox_min[0]).toBeCloseTo(-33, 6);
+});
+
+test("client pins scene, exact mesh and utterance focus across reloads", async () => {
+	const { scene, post, app, env } = await setup();
+	const { sceneId, partIds } = scene.read();
+	const other = await setup();
+	expect(sceneId).not.toBe(other.scene.sceneId);
+	const original = scene.saved(1);
+	const events: Signal[] = [];
+	const off = scene.subscribe((s) => events.push(s));
+	const id = crypto.randomUUID();
+	const input = {
+		id,
+		actor: "web",
+		baseRevision: 1,
+		selectedId: partIds.rest,
+		scope: [partIds.rest],
+		change: { type: "params", values: { angle: 10 } },
+		expectations: [
+			{
+				kind: "slope",
+				part: "rest",
+				axis: "y",
+				zMm: [20, 70],
+				degrees: 10,
+				toleranceDeg: 0.1,
+			},
+			{ kind: "contact", a: "base", b: "rest" },
+		],
+	};
+	const pin = `?sceneId=${sceneId}`;
+	expect((await other.post(`candidates${pin}`, input)).status).toBe(409);
+	expect(
+		(await post(`candidates${pin}`, { ...input, scope: [partIds.lip] })).status,
+	).toBe(409);
+	const wrongPart = crypto.randomUUID();
+	expect(
+		(
+			await post(`candidates${pin}`, {
+				...input,
+				id: wrongPart,
+				scope: undefined,
+				expectations: [],
+				change: { type: "translate", part: "lip", deltaMm: [1, 0, 0] },
+			})
+		).status,
+	).toBe(202);
+	expect((await settled(app, wrongPart)).status).toBe("invalid");
+	expect(
+		(await post(`candidates${pin}`, { ...input, selectedId: "part-1-missing" }))
+			.status,
+	).toBe(409);
+	scene.select(1, "lip");
+	expect((await post(`candidates${pin}`, input)).status).toBe(202);
+	const result = await settled(app, id);
+	expect(result.selectedId).toBe(partIds.rest);
+	expect(result.status).toBe("ready");
+	expect(result.differences.map((d: { id: string }) => d.id)).toEqual([
+		partIds.rest,
+	]);
+	expect(
+		(await post(`candidates${pin}`, { ...input, selectedId: null })).status,
+	).toBe(409);
+	expect(
+		(await post(`candidates/${id}/adopt${pin}`, { hash: result.hash })).ok,
+	).toBe(true);
+	expect(events.at(-1)).toMatchObject({ sceneId, revision: 2 });
+	off();
+	const db = createDbRuntime(env);
+	cleanup.push(() => db.close());
+	const reopened = await studio(db.client, "unused");
+	expect(reopened.saved(1)).toEqual(original);
+	const saved = await (await app.request(`/api/revisions/2${pin}`)).json();
+	expect(saved.glbHash).toBe(
+		new Bun.CryptoHasher("sha256")
+			.update(reopened.file(2, "glb"))
+			.digest("hex"),
+	);
+	expect(saved.report.checks[0].actual).toBeCloseTo(10, 1);
+	expect(saved.report.checks[1].actual).toBe("FlushContact");
+	expect(saved.params.angle).toBe(10);
+	expect((await app.request(`/api/revisions/3${pin}`)).status).toBe(404);
 });

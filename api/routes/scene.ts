@@ -2,6 +2,12 @@ import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
+import {
+	adoption,
+	assistantRequest,
+	candidateId,
+	proposal,
+} from "../../shared/schemas/candidate";
 import { edit, select } from "../../shared/schemas/scene";
 import { StudioError } from "../modules/scene/document";
 import { inputLimit } from "../modules/scene/io";
@@ -35,6 +41,10 @@ export function routes(scene: Studio) {
 		}),
 	);
 	app.use(async (c, next) => {
+		// All reads and writes made by a connected client after discovery pin the database.
+		const target = c.req.query("sceneId");
+		if (target !== undefined && target !== scene.sceneId)
+			throw new StudioError("接続先のシーンが変わりました", 409);
 		if (
 			c.req.method === "POST" &&
 			c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase() !==
@@ -50,6 +60,78 @@ export function routes(scene: Studio) {
 	});
 	app.post("/edit", async (c) =>
 		c.json(await scene.edit(edit.parse(await readJson(c)))),
+	);
+	app.get("/candidates", (c) => c.json(scene.candidates.list()));
+	app.get("/assistant", (c) => c.json({ model: scene.assistantModel }));
+	app.post("/assistant", async (c) =>
+		c.json(
+			await scene.ask({
+				...assistantRequest.parse(await readJson(c)),
+				actor: "assistant",
+			}),
+			202,
+		),
+	);
+	app.post("/candidates", async (c) =>
+		c.json(await scene.propose(proposal.parse(await readJson(c))), 202),
+	);
+	app.get("/candidates/:id", (c) =>
+		c.json(scene.candidates.get(candidateId.parse(c.req.param("id")))),
+	);
+	app.post("/candidates/:id/adopt", async (c) => {
+		const { hash } = adoption.parse(await readJson(c));
+		return c.json(
+			await scene.adopt(candidateId.parse(c.req.param("id")), hash),
+		);
+	});
+	app.post("/candidates/:id/cancel", async (c) =>
+		c.json(
+			await scene.candidates.end(
+				candidateId.parse(c.req.param("id")),
+				"cancelled",
+			),
+		),
+	);
+	app.post("/candidates/:id/discard", async (c) =>
+		c.json(
+			await scene.candidates.end(
+				candidateId.parse(c.req.param("id")),
+				"discarded",
+			),
+		),
+	);
+	app.post("/candidates/:id/rebase", async (c) => {
+		const { id, baseRevision } = z
+			.strictObject({ id: candidateId, baseRevision: z.int().positive() })
+			.parse(await readJson(c));
+		return c.json(
+			await scene.rebase(
+				candidateId.parse(c.req.param("id")),
+				id,
+				baseRevision,
+			),
+			202,
+		);
+	});
+	app.get("/candidates/:id/files/:format", (c) => {
+		const format = z.enum(["glb", "png"]).parse(c.req.param("format"));
+		return new Response(
+			new Uint8Array(
+				scene.candidates.file(candidateId.parse(c.req.param("id")), format),
+			),
+			{
+				headers: {
+					"content-type": format === "glb" ? "model/gltf-binary" : "image/png",
+				},
+			},
+		);
+	});
+	app.get("/revisions/:revision", (c) =>
+		c.json(
+			scene.saved(
+				z.coerce.number().int().positive().parse(c.req.param("revision")),
+			),
+		),
 	);
 	app.get("/revisions/:revision/:format", (c) => {
 		const format = z.enum(["glb", "png"]).parse(c.req.param("format"));

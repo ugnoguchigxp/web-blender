@@ -4,6 +4,7 @@ import { StudioError } from "../api/modules/scene/document";
 import { evaluate } from "../api/modules/scene/engine";
 import { inputLimit, readText } from "../api/modules/scene/io";
 import { defaultPort, localAddress } from "../shared/origin";
+import { adoption, candidateId, proposal } from "../shared/schemas/candidate";
 import {
 	edit,
 	expectations,
@@ -15,8 +16,15 @@ const usage = `Usage: bun run wb <command>
   check FILE|- [--expect FILE]          Evaluate locally without saving
   scene                                 Read source, revision, selection, measurements
   select PART --base N                  Share selection (use - to clear)
-  edit FILE|- --base N [--expect FILE]  Apply one JSON operation to the open scene
-  apply FILE|- --base N [--expect FILE] Replace the open scene with a Forma script
+  edit FILE|- --base N [--expect FILE] [--only PART,...]  Apply one JSON operation
+  apply FILE|- --base N [--expect FILE] [--only PART,...] Replace the Forma script
+  propose FILE|- --base N [--expect FILE] [--only PART,...] [--id UUID]  Create a preview
+  candidates                            List recent previews
+  candidate ID                          Inspect a preview
+  adopt ID --hash SHA256                Save the inspected preview
+  cancel ID                             Stop evaluation
+  discard ID                            Discard a preview
+  rebase ID --base N [--id UUID]         Evaluate another preview on the current revision
   export DIR --revision N               Write the exact GLB and PNG to a new directory
   help                                  Print this reference
 The shared editor uses http://127.0.0.1:${defaultPort} by default (WB_PORT). Input "-" reads stdin.
@@ -79,6 +87,9 @@ async function main() {
 			expect: { type: "string" },
 			base: { type: "string" },
 			revision: { type: "string" },
+			only: { type: "string" },
+			id: { type: "string" },
+			hash: { type: "string" },
 			help: { type: "boolean", short: "h" },
 		},
 		tokens: true,
@@ -96,19 +107,46 @@ async function main() {
 		scene: [],
 		check: ["expect"],
 		select: ["base"],
-		edit: ["base", "expect"],
-		apply: ["base", "expect"],
+		edit: ["base", "expect", "only"],
+		apply: ["base", "expect", "only"],
+		propose: ["base", "expect", "only", "id"],
+		candidates: [],
+		candidate: [],
+		adopt: ["hash"],
+		cancel: [],
+		discard: [],
+		rebase: ["base", "id"],
 		export: ["revision"],
 	};
 	if (
 		!Object.hasOwn(allowed, cmd) ||
 		extra.length ||
-		(cmd === "scene" ? file !== undefined : !file) ||
+		(["scene", "candidates"].includes(cmd) ? file !== undefined : !file) ||
 		Object.keys(values).some((k) => !allowed[cmd]?.includes(k))
 	)
 		throw new StudioError(usage, 400);
 	if (cmd === "scene") return (await request("scene")).json();
+	if (cmd === "candidates") return (await request("candidates")).json();
 	if (!file) throw new StudioError(usage, 400);
+	if (["candidate", "adopt", "cancel", "discard", "rebase"].includes(cmd)) {
+		const id = candidateId.parse(file);
+		const path = `candidates/${id}`;
+		if (cmd === "candidate") return (await request(path)).json();
+		const body =
+			cmd === "adopt"
+				? adoption.parse({ hash: values.hash })
+				: cmd === "rebase"
+					? {
+							baseRevision: z.coerce
+								.number()
+								.int()
+								.positive()
+								.parse(values.base),
+							id: candidateId.parse(values.id ?? crypto.randomUUID()),
+						}
+					: {};
+		return (await request(`${path}/${cmd}`, body)).json();
+	}
 	if (cmd === "export") {
 		const n = z.coerce.number().int().positive().parse(values.revision);
 		const files = await Promise.all(
@@ -149,14 +187,23 @@ async function main() {
 		).json();
 	const data = await input(file);
 	const change =
-		cmd === "edit"
+		cmd === "edit" || cmd === "propose"
 			? JSON.parse(data)
 			: { type: "replace", source: sourceText.parse(data) };
+	const body = edit.parse({
+		baseRevision,
+		actor: "cli",
+		change,
+		expectations: checks,
+		scope: values.only?.split(",").map((name) => name.trim()),
+	});
 	return (
-		await request(
-			"edit",
-			edit.parse({ baseRevision, actor: "cli", change, expectations: checks }),
-		)
+		await (cmd === "propose"
+			? request(
+					"candidates",
+					proposal.parse({ ...body, id: values.id ?? crypto.randomUUID() }),
+				)
+			: request("edit", body))
 	).json();
 }
 try {

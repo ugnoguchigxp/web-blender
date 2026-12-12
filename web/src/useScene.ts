@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Change, Scene, Signal } from "../../shared/schemas/scene";
+import type {
+	Change,
+	PartDifference,
+	Scene,
+	Signal,
+} from "../../shared/schemas/scene";
 
-async function api<T>(
+import { bindScene, pinned } from "./sceneLink";
+
+export async function api<T>(
 	path: string,
 	body?: unknown,
 	signal?: AbortSignal,
 ): Promise<T> {
-	const r = await fetch(`/api/${path}`, {
+	const r = await fetch(pinned(`/api/${path}`), {
 		signal: signal ?? AbortSignal.timeout(45000),
 		...(body === undefined
 			? {}
@@ -17,7 +24,17 @@ async function api<T>(
 				}),
 	});
 	const result = await r.json();
-	if (!r.ok) throw new Error(result.error ?? "通信エラー");
+	if (!r.ok) {
+		const detail = result.detail as
+			| { outsideScope?: PartDifference[] }
+			| undefined;
+		const outside = detail?.outsideScope?.map((part) => part.name).join("、");
+		throw new Error(
+			outside
+				? `${result.error}（${outside}）`
+				: (result.error ?? "通信エラー"),
+		);
+	}
 	return result;
 }
 function message(e: unknown) {
@@ -32,6 +49,12 @@ export function useScene() {
 	const [reload, setReload] = useState(0);
 	const submitting = useRef(false);
 	const accept = useCallback((next: Scene) => {
+		if (!bindScene(next.sceneId)) {
+			setReadError(
+				"接続先のシーンが変わりました。作業を確認して再読み込みしてください。",
+			);
+			return;
+		}
 		setSnapshot((prev) =>
 			prev && prev.revision > next.revision ? prev : next,
 		);
@@ -46,6 +69,13 @@ export function useScene() {
 			events = new EventSource("/api/events");
 			events.onmessage = (e) => {
 				const next = JSON.parse(e.data) as Signal;
+				if (!bindScene(next.sceneId)) {
+					setSignal(null);
+					setReadError(
+						"接続先のシーンが変わりました。作業を確認して再読み込みしてください。",
+					);
+					return;
+				}
 				setSignal(next);
 				// Keep the last known selection if the stream disconnects.
 				setSnapshot((prev) =>
@@ -134,7 +164,17 @@ export function useScene() {
 			setError("");
 			try {
 				accept(
-					await api<Scene>("edit", { change, baseRevision, actor: "web" }),
+					await api<Scene>("edit", {
+						change,
+						baseRevision,
+						actor: "web",
+						scope:
+							change.type === "boolean"
+								? [change.part, change.tool]
+								: "part" in change
+									? [change.part]
+									: undefined,
+					}),
 				);
 				return true;
 			} catch (e) {
@@ -166,6 +206,8 @@ export function useScene() {
 		busy: saving ? "web" : (signal?.busy ?? null),
 		saving,
 		behind,
+		candidateVersion: signal?.candidateVersion,
+		accept,
 		error: error || readError,
 		setError,
 		select,

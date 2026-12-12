@@ -770,3 +770,143 @@ textarea {
 		max-width: 34%;
 	}
 }
+
+.propertyControl {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-top: 8px;
+}
+.propertyControl :is(input, select) {
+	min-width: 0;
+	border: 1px solid #373d48;
+	border-radius: 5px;
+	background: #15181f;
+	color: #ebeff5;
+	padding: 5px;
+}
+.propertyControl input {
+	width: 100%;
+}
+.propertyControl :where(button) {
+	white-space: nowrap;
+}
+.pivotPosition {
+	margin-top: 4px;
+	color: #b6bfcc;
+	text-align: right;
+	font: 11px var(--mono);
+}
+.contact label {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	margin-top: 3px;
+	color: #aab1bf;
+}
+
+.candidatePanel :where(select) {
+	max-width: 80%;
+}
+.candidateDetail,
+.candidateDifference {
+	display: grid;
+	gap: 7px;
+}
+.candidateDetail img {
+	width: 100%;
+	border-radius: 5px;
+}
+.candidateDifference {
+	grid-template-columns: 1fr auto;
+	border-bottom: 1px solid var(--line);
+	padding: 7px 0;
+}
+.candidateDifference :where(small) {
+	grid-column: 1 / -1;
+	color: #b6bfcc;
+}
+.candidateActions {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 7px;
+}
+
+.assistantForm {
+	display: grid;
+	gap: 8px;
+}
+.assistantForm :where(textarea) {
+	height: auto;
+	min-height: 78px;
+	border: 1px solid var(--line);
+	border-radius: 6px;
+	padding: 8px;
+	white-space: pre-wrap;
+}
+.assistantForm :where(small),
+.candidatePrompt {
+	color: #b6bfcc;
+	overflow-wrap: anywhere;
+}
+.candidatePrompt {
+	white-space: pre-wrap;
+}
+
+.modelForm {
+	width: 100%;
+}
+.modelForm fieldset,
+.modelOptions {
+	display: grid;
+	gap: 8px;
+}
+.modelForm fieldset {
+	margin: 8px 0;
+}
+.modelField {
+	display: grid;
+	gap: 4px;
+}
+.modelField :where(input, select) {
+	width: 100%;
+	min-width: 0;
+	border: 1px solid var(--line);
+	border-radius: 5px;
+	background: #15181f;
+	color: inherit;
+	padding: 5px;
+}
+.modelVector {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 6px;
+}
+.operationList {
+	margin: 5px 0;
+	padding-left: 18px;
+}
+.operationList li > :where(button) {
+	margin-left: 5px;
+}
+
+.viewportOptions {
+	position: absolute;
+	left: 15px;
+	top: 56px;
+	background: #1a1e26ed;
+	border: 1px solid #ffffff14;
+	border-radius: 7px;
+	padding: 7px 10px;
+}
+.viewportOptions label {
+	display: block;
+	margin-top: 7px;
+}
+.viewportOptions output {
+	display: block;
+	margin-top: 6px;
+	color: #ffcd7d;
+}

@@ -2,6 +2,7 @@ import {
 	Box,
 	Check,
 	CircleAlert,
+	Pencil,
 	Ruler,
 	SlidersHorizontal,
 	SwatchBook,
@@ -10,10 +11,14 @@ import {
 import { useEffect, useState } from "react";
 import {
 	type Change,
+	type Checks,
 	center,
+	rotationPivot,
+	rotationPoint,
 	type Scene,
 	type Vec,
 } from "../../shared/schemas/scene";
+import { Modeling } from "./Modeling";
 
 const colors = [
 	"#516983",
@@ -70,7 +75,10 @@ export function Inspector({
 }) {
 	const name = scene.selected;
 	const part = name && scene.report.parts[name];
+	const partId = name ? scene.partIds[name] : undefined;
+	const pivot = partId ? (scene.pivots[partId] ?? "center") : "center";
 	const [confirm, setConfirm] = useState<string | null>(null);
+	const [renaming, setRenaming] = useState<string | null>(null);
 	useEffect(() => {
 		if (name !== confirm) setConfirm(null);
 	}, [confirm, name]);
@@ -137,6 +145,14 @@ export function Inspector({
 							<button
 								type="button"
 								className="icon"
+								aria-label="部品名を変更"
+								onClick={() => setRenaming(renaming === name ? null : name)}
+							>
+								<Pencil size={14} />
+							</button>
+							<button
+								type="button"
+								className="icon"
 								aria-label="部品を削除"
 								disabled={Object.keys(scene.report.parts).length < 2}
 								title={
@@ -149,6 +165,29 @@ export function Inspector({
 								<Trash2 size={15} />
 							</button>
 						</div>
+						{renaming === name && (
+							<form
+								className="propertyControl"
+								onSubmit={(e) => {
+									e.preventDefault();
+									const next = String(
+										new FormData(e.currentTarget).get("name"),
+									);
+									if (next !== name)
+										edit({ type: "rename", part: partId ?? name, name: next });
+									setRenaming(null);
+								}}
+							>
+								<input
+									aria-label="新しい部品名"
+									name="name"
+									pattern="[A-Za-z][A-Za-z0-9_]{0,63}"
+									defaultValue={name}
+									required
+								/>
+								<button type="submit">変更</button>
+							</form>
+						)}
 						{confirm === name && (
 							<div className="confirm">
 								<span>削除しますか？</span>
@@ -165,6 +204,26 @@ export function Inspector({
 						)}
 						{row("中心位置", center(part), "position")}
 						{row("外形寸法", part.size, "size")}
+						<label className="propertyControl sub">
+							回転支点
+							<select
+								value={pivot}
+								onChange={(e) =>
+									edit({
+										type: "pivot",
+										part: partId ?? name,
+										pivot: rotationPivot.parse(e.target.value),
+									})
+								}
+							>
+								<option value="center">外形中心</option>
+								<option value="bottom">下端</option>
+								<option value="origin">原点</option>
+							</select>
+						</label>
+						<p className="pivotPosition" title="回転支点の座標">
+							{rotationPoint(part, pivot).map(round).join(", ")} mm
+						</p>
 						{row("追加回転", [0, 0, 0], "rotation")}
 						<div className="sub colorLabel">
 							<SwatchBook size={13} />
@@ -196,6 +255,7 @@ export function Inspector({
 								}}
 							/>
 						</div>
+						<Modeling scene={scene} busy={busy} edit={edit} />
 					</section>
 				) : (
 					<section className="empty">
@@ -206,7 +266,7 @@ export function Inspector({
 					<>
 						<h2>
 							<SlidersHorizontal size={15} />
-							パラメータ
+							シーン全体のパラメータ
 						</h2>
 						<section className="values">
 							{Object.entries(scene.params).map(([k, v]) => (
@@ -232,14 +292,48 @@ export function Inspector({
 			<section className="report">
 				<p className="good">
 					<Check size={14} />
-					全パーツが水密
+					{Object.keys(scene.report.parts).length
+						? "全パーツが水密"
+						: "部品を追加してください"}
 				</p>
-				{contacts.map((c) => (
-					<p key={`${c.a}:${c.b}`}>
-						{c.a} ↔ {c.b}
-						<span>{c.kind === "FlushContact" ? "接触" : c.kind}</span>
-					</p>
-				))}
+				{contacts.map((c) => {
+					const a = scene.partIds[c.a],
+						b = scene.partIds[c.b];
+					const index = scene.constraints.findIndex(
+						(check) =>
+							check.kind === "contact" &&
+							((check.a === a && check.b === b) ||
+								(check.a === b && check.b === a)),
+					);
+					return (
+						<div className="contact" key={`${c.a}:${c.b}`}>
+							<p>
+								{c.a} ↔ {c.b}
+								<span>{c.kind === "FlushContact" ? "接触" : c.kind}</span>
+							</p>
+							{a && b && (c.kind === "FlushContact" || index >= 0) && (
+								<label>
+									<input
+										type="checkbox"
+										aria-label={`${c.a} と ${c.b} の接触を保持`}
+										checked={index >= 0}
+										disabled={
+											busy || (index < 0 && scene.constraints.length >= 32)
+										}
+										onChange={() => {
+											const checks: Checks =
+												index >= 0
+													? scene.constraints.filter((_, i) => i !== index)
+													: [...scene.constraints, { kind: "contact", a, b }];
+											edit({ type: "constraints", checks });
+										}}
+									/>
+									接触を保持
+								</label>
+							)}
+						</div>
+					);
+				})}
 				{scene.report.checks
 					.filter((c) => c.expected.kind !== "contact")
 					.map(({ expected, actual }, i) => {
@@ -247,16 +341,38 @@ export function Inspector({
 						const value = Array.isArray(actual)
 							? `${actual.map(round).join(" × ")} mm`
 							: typeof actual === "number"
-								? `${round(actual)}°`
+								? expected.kind === "section"
+									? `${actual} ループ`
+									: `${round(actual)}°`
 								: "—";
 						return (
 							<p className="good" key={JSON.stringify([expected, i])}>
 								<Check size={14} />
-								{expected.part} {expected.kind === "slope" ? "傾き" : "寸法"}
+								{expected.part}{" "}
+								{expected.kind === "slope"
+									? "傾き"
+									: expected.kind === "section"
+										? "断面"
+										: "寸法"}
 								<span>{value}</span>
 							</p>
 						);
 					})}
+				{!!scene.report.sections?.length && (
+					<details>
+						<summary>最終形の断面</summary>
+						{scene.report.sections.map((section) => (
+							<p key={JSON.stringify([section.part, section.zMm])}>
+								{section.part} · Z {section.zMm} mm
+								<span>
+									{section.loops === null
+										? "計測不能"
+										: `${section.loops} ループ`}
+								</span>
+							</p>
+						))}
+					</details>
+				)}
 				{issues.map((text, i) => (
 					<p className="warn" key={text + String(i)}>
 						<CircleAlert size={13} />
