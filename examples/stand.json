@@ -1,0 +1,6 @@
+[
+  { "kind": "size", "part": "base", "mm": [90, 70, 6], "toleranceMm": 0.05 },
+  { "kind": "contact", "a": "base", "b": "rest" },
+  { "kind": "contact", "a": "base", "b": "lip" },
+  { "kind": "slope", "part": "rest", "axis": "y", "zMm": [20, 70], "degrees": 15, "toleranceDeg": 0.1 }
+]

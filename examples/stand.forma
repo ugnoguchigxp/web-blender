@@ -1,0 +1,29 @@
+# Desk stand. Front = -Y. The back leans toward +Y from vertical.
+units("mm")
+width = 90
+floor = 6
+angle = 15
+height = 80
+thickness = 6
+panel = width - 20
+
+base = box(width, 70, floor, z0=0)
+  | bevel(vertical, 8, segs=8)
+  | mat("slate", color=(0.21, 0.31, 0.43))
+
+# Round in the XY plane, then stand upright before pivoting on the rear edge.
+_panel = box(panel, height, thickness)
+  | bevel(vertical, 9, segs=8)
+  | cut(cyl(13, thickness + 2, segs=64), at=(0, 5, 0))
+
+rest = _panel
+  | rot(90, 0, 0)
+  | move(0, -thickness/2, height/2)
+  | rot(-angle, 0, 0)
+  | move(0, 10, floor)
+  | mat("teal", color=(0.14, 0.65, 0.61))
+
+lip = box(panel, 5, 10, at=(0, -24, 0), z0=floor)
+  | bevel(vertical, 2, segs=4)
+  | cut(box(14, 9, 9), at=(0, -24, floor+7))
+  | mat("ochre", color=(0.95, 0.55, 0.16))

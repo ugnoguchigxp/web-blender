@@ -1,0 +1,6 @@
+units("mm")
+tray = box(110, 75, 24, z0=0)
+  | bevel(vertical, 10, segs=8)
+  | shell(3, open_top=true)
+  | mat("clay", color=(0.80, 0.36, 0.22), roughness=0.7)
+section(tray, 12)

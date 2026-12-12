@@ -1,0 +1,17 @@
+node_modules/
+.web-blender/
+out/
+.env*
+.DS_Store
+dist/
+test-results/
+playwright-report/
+
+# Local data, diagnostics and browser test artifacts
+*.sqlite
+*.sqlite-*
+*.db
+*.db-*
+*.log
+coverage/
+blob-report/
