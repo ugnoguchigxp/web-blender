@@ -3,6 +3,7 @@ import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inflateRawSync } from "node:zlib";
 import { createApp } from "../api/app/hono";
 import { createDbRuntime } from "../api/db";
 import { runSqliteMigrations } from "../api/db/migrate-sqlite";
@@ -23,7 +24,7 @@ async function setup(assistant?: Assistant) {
 	const dir = await mkdtemp(join(tmpdir(), "wb-test-"));
 	cleanup.push(() => rm(dir, { recursive: true, force: true }));
 	const env = { databaseUrl: join(dir, "test.sqlite") };
-	expect((await runSqliteMigrations(env)).applied).toBe(4);
+	expect((await runSqliteMigrations(env)).applied).toBe(6);
 	expect((await runSqliteMigrations(env)).applied).toBe(0);
 	const db = createDbRuntime(env);
 	cleanup.push(() => db.close());
@@ -218,7 +219,7 @@ test("migrations can start concurrently without applying a file twice", async ()
 		runSqliteMigrations(env),
 	]);
 	expect(results.map((r) => r.applied).reduce((total, r) => total + r, 0)).toBe(
-		4,
+		6,
 	);
 });
 
@@ -500,7 +501,7 @@ test("migration backfills IDs and keeps existing model files byte-for-byte", asy
 	} finally {
 		legacy.close();
 	}
-	expect((await runSqliteMigrations(env)).applied).toBe(3);
+	expect((await runSqliteMigrations(env)).applied).toBe(5);
 	const db = createDbRuntime(env);
 	cleanup.push(() => db.close());
 	const scene = await studio(db.client, initial);
@@ -887,4 +888,237 @@ test("client pins scene, exact mesh and utterance focus across reloads", async (
 	expect(saved.report.checks[1].actual).toBe("FlushContact");
 	expect(saved.params.angle).toBe(10);
 	expect((await app.request(`/api/revisions/3${pin}`)).status).toBe(404);
+});
+
+test("independent projects retain historical files, titles, navigation, versions and deletion receipts", async () => {
+	const { scene, app, post } = await setup();
+	const original = scene.file(1, "glb");
+	const change = async (change: Change, status = 200) => {
+		const result = await post("edit", {
+			actor: "web",
+			baseRevision: scene.read().revision,
+			change,
+		});
+		expect(result.status).toBe(status);
+	};
+	await change({ type: "params", values: { angle: 20 } });
+	const a = scene.read();
+	const id = crypto.randomUUID();
+	await post("candidates", {
+		id,
+		actor: "web",
+		baseRevision: 2,
+		selectedId: null,
+		change: {
+			type: "createProject",
+			title: "作品 1",
+			source: 'units("mm")\nrest = box(10,20,30, z0=0)',
+		},
+	});
+	const candidate = await settled(app, id);
+	expect(candidate.status).toBe("ready");
+	expect(scene.library.list()).toHaveLength(1);
+	expect(
+		(await post(`candidates/${id}/adopt`, { hash: candidate.hash })).ok,
+	).toBe(true);
+	const b = scene.read();
+	expect(b.projectId).not.toBe(a.projectId);
+	expect(b.history).toHaveLength(1);
+	expect(b.undoRevision).toBeNull();
+	expect(b.partIds.rest).not.toBe(a.partIds.rest);
+	await change({ type: "restore", revision: 1 }, 409);
+	await change({ type: "undo" }, 409);
+	const rename = {
+		id: crypto.randomUUID(),
+		baseRevision: b.revision,
+		projectId: a.projectId,
+		version: a.project.version,
+		action: { type: "rename", title: "スタンド" },
+	};
+	expect((await post("projects/manage", rename)).status).toBe(200);
+	expect((await post("projects/manage", rename)).status).toBe(200);
+	expect(
+		(await post("projects/manage", { ...rename, id: crypto.randomUUID() }))
+			.status,
+	).toBe(409);
+	const list = await (await app.request("/api/projects")).json();
+	expect(list).toHaveLength(2);
+	expect(list.find((item: { id: number }) => item.id === 1).title).toBe(
+		"スタンド",
+	);
+	expect(
+		await (await app.request("/api/projects/1/versions?before=2")).json(),
+	).toMatchObject([{ revision: 1, title: "作品 1" }]);
+	await change(
+		{ type: "openProject", projectId: a.projectId, revision: 1 },
+		409,
+	);
+	await change({
+		type: "openProject",
+		projectId: a.projectId,
+		revision: a.revision,
+	});
+	expect(scene.read().project.title).toBe("スタンド");
+	expect(scene.read().params.angle).toBe(20);
+	expect(scene.read().history.map((h) => h.revision)).toEqual([4, 2, 1]);
+	expect(scene.read().undoRevision).toBe(1);
+	await change({ type: "restore", revision: 1 });
+	expect(scene.file(5, "glb")).toEqual(original);
+	const del = {
+		...rename,
+		id: crypto.randomUUID(),
+		baseRevision: 5,
+		action: { type: "delete" },
+	};
+	expect(
+		(
+			await post("projects/manage", {
+				...del,
+				version: scene.read().project.version,
+			})
+		).status,
+	).toBe(409);
+	const remove = { ...del, projectId: b.projectId, version: b.project.version };
+	expect((await post("projects/manage", remove)).status).toBe(200);
+	expect((await post("projects/manage", remove)).status).toBe(200);
+	expect(scene.library.list()).toHaveLength(1);
+	expect(scene.saved(3).source).toContain("10,20,30");
+	await change({ type: "openProject", projectId: 3, revision: 3 }, 404);
+});
+
+test("revision exports are pinned to the original geometry in every format", async () => {
+	const { app, scene } = await setup();
+	await scene.edit({
+		baseRevision: 1,
+		actor: "web",
+		change: { type: "new" },
+		expectations: [],
+	});
+	const bytes = async (format: string) => {
+		const response = await app.request(`/api/revisions/1/${format}`);
+		expect(response.status).toBe(200);
+		return Buffer.from(await response.arrayBuffer());
+	};
+	expect(await bytes("glb")).toEqual(scene.file(1, "glb"));
+	expect(await bytes("png")).toEqual(scene.file(1, "png"));
+	const stl = await bytes("stl");
+	expect(stl.length).toBe(84 + 50 * stl.readUInt32LE(80));
+	const parts = Object.values(scene.saved(1).report.parts);
+	expect(stl.readUInt32LE(80)).toBe(parts.reduce((sum, p) => sum + p.tris, 0));
+	const obj = (await bytes("obj")).toString();
+	expect(obj).toContain("o rest");
+	expect(obj).toContain("o base");
+	const vertices = obj
+		.split("\n")
+		.filter((v) => v.startsWith("v "))
+		.map((v) => v.trim().split(/\s+/).slice(1).map(Number));
+	expect(vertices.length).toBeGreaterThan(0);
+	for (const i of [0, 1, 2] as const) {
+		const coordinates = vertices.map((v) => {
+			const n = v[i];
+			if (n === undefined || !Number.isFinite(n))
+				throw new Error("Invalid OBJ vertex coordinate");
+			return n;
+		});
+		expect(Math.min(...coordinates)).toBeCloseTo(
+			Math.min(...parts.map((p) => p.bbox_min[i])),
+			3,
+		);
+		expect(Math.max(...coordinates)).toBeCloseTo(
+			Math.max(...parts.map((p) => p.bbox_max[i])),
+			3,
+		);
+	}
+	const step = (await bytes("step")).toString();
+	expect(step).toContain("ISO-10303-21");
+	expect(step).toContain("PLANE");
+	const zip = await bytes("3mf");
+	expect(zip.readUInt32LE()).toBe(0x04034b50);
+	const end = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 5, 6]));
+	expect(end).toBeGreaterThan(0);
+	let model = "";
+	for (let i = zip.readUInt32LE(end + 16); i < end; ) {
+		expect(zip.readUInt32LE(i)).toBe(0x02014b50);
+		const n = zip.readUInt16LE(i + 28);
+		if (zip.toString("utf8", i + 46, i + 46 + n) === "3D/3dmodel.model") {
+			const start = zip.readUInt32LE(i + 42);
+			const offset =
+				start +
+				30 +
+				zip.readUInt16LE(start + 26) +
+				zip.readUInt16LE(start + 28);
+			const data = zip.subarray(offset, offset + zip.readUInt32LE(i + 20));
+			model = (
+				zip.readUInt16LE(i + 10) === 8 ? inflateRawSync(data) : data
+			).toString();
+		}
+		i += 46 + n + zip.readUInt16LE(i + 30) + zip.readUInt16LE(i + 32);
+	}
+	expect(model).toContain('unit="millimeter"');
+	expect(model).toContain("<mesh>");
+	expect(model).toContain("<triangle ");
+	expect((await app.request("/api/revisions/2/stl")).status).toBe(422);
+});
+
+test("a new chair candidate cannot pass on slope alone when the back misses the seat", async () => {
+	const { app, post, scene } = await setup();
+	const id = crypto.randomUUID();
+	const source = [
+		'units("mm")',
+		"seat = box(400,400,20,z0=400)",
+		"leg1 = box(30,30,400,at=(-170,-170,0),z0=0)",
+		"leg2 = box(30,30,400,at=(170,-170,0),z0=0)",
+		"leg3 = box(30,30,400,at=(-170,170,0),z0=0)",
+		"leg4 = box(30,30,400,at=(170,170,0),z0=0)",
+		"back = box(400,20,450,z0=0) | rot(-15,0,0) | move(0,180,450)",
+	].join("\n");
+	const response = await post("candidates", {
+		id,
+		actor: "web",
+		baseRevision: 1,
+		selectedId: null,
+		change: { type: "createProject", title: "後傾の椅子", source },
+		expectations: [
+			{
+				kind: "slope",
+				part: "back",
+				axis: "y",
+				zMm: [500, 800],
+				degrees: 15,
+				toleranceDeg: 0.05,
+			},
+			{ kind: "contact", a: "seat", b: "back" },
+		],
+	});
+	expect(response.status).toBe(202);
+	const item = await settled(app, id);
+	expect(item.status).toBe("invalid");
+	expect(item.report.checks[0].actual).toBeCloseTo(15, 3);
+	expect(item.report.checks[0].passed).toBe(true);
+	expect(item.report.checks[1].passed).toBe(false);
+	expect(
+		(await post(`candidates/${id}/adopt`, { hash: item.hash })).status,
+	).toBe(422);
+	expect(scene.library.list()).toHaveLength(1);
+});
+
+test("a project history continues beyond the most recent fifty revisions", async () => {
+	const { scene, env } = await setup();
+	const db = new Database(env.databaseUrl);
+	try {
+		db.exec(`WITH RECURSIVE more(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM more WHERE n<52)
+ INSERT INTO scene_revisions(revision,actor,label,engine,source_hash,source,report,design,glb,png)
+ SELECT n,actor,label,engine,source_hash,source,report,design,glb,png FROM more, scene_revisions WHERE revision=1;
+ UPDATE projects SET latest=52,version=52 WHERE id=1;`);
+	} finally {
+		db.close();
+	}
+	expect(scene.read().history).toHaveLength(30);
+	const recent = scene.library.history(1);
+	expect(recent).toHaveLength(50);
+	expect(
+		scene.library
+			.history(1, recent.at(-1)?.revision)
+			.map((item) => item.revision),
+	).toEqual([2, 1]);
 });

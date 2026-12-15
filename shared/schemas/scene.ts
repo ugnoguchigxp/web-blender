@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { Brief } from "./candidate";
 
 const number = z.number().min(-1e6).max(1e6);
 const vec = z.tuple([number, number, number]);
@@ -7,7 +8,7 @@ const size = z.tuple([dimension, dimension, dimension]);
 const axis = z.enum(["x", "y", "z"]);
 const name = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/);
 export const partId = z.string().regex(/^part-[1-9]\d*-[a-zA-Z]\w{0,63}$/);
-const partRef = z.union([name, partId]);
+export const partRef = z.union([name, partId]);
 const revision = z.int().positive();
 export const rotationPivot = z.enum(["center", "bottom", "origin"]);
 export type RotationPivot = z.infer<typeof rotationPivot>;
@@ -20,6 +21,26 @@ export const sourceText = z
 export const expectations = z
 	.array(
 		z.discriminatedUnion("kind", [
+			z.strictObject({
+				kind: z.literal("hole"),
+				part: partRef,
+				centerMm: z.tuple([number, number]),
+				diameterMm: dimension,
+				toleranceMm: number.nonnegative(),
+			}),
+			z.strictObject({
+				kind: z.literal("tray"),
+				part: partRef,
+				wallMm: dimension,
+				bottomMm: dimension,
+				toleranceMm: number.nonnegative(),
+			}),
+			z.strictObject({
+				kind: z.literal("bottom"),
+				part: partRef,
+				mm: vec,
+				toleranceMm: number.nonnegative(),
+			}),
 			z.strictObject({
 				kind: z.literal("size"),
 				part: partRef,
@@ -121,8 +142,13 @@ const geometryChanges = [
 	z.strictObject({ type: z.literal("section"), part: partRef, zMm: number }),
 ] as const;
 export type GeometryChange = z.infer<(typeof geometryChanges)[number]>;
-export const proposalChange = z.discriminatedUnion("type", [
+const singleChange = z.discriminatedUnion("type", [
 	...geometryChanges,
+	z.strictObject({
+		type: z.literal("updateStep"),
+		index: z.int().nonnegative(),
+		step: z.discriminatedUnion("type", geometryChanges),
+	}),
 	z.strictObject({
 		type: z.literal("replace"),
 		source: sourceText,
@@ -143,8 +169,52 @@ export const proposalChange = z.discriminatedUnion("type", [
 		pivot: rotationPivot,
 	}),
 ]);
+const title = z.string().trim().min(1).max(120);
+export const proposalChange = z.discriminatedUnion("type", [
+	...singleChange.options,
+	z.strictObject({
+		type: z.literal("createProject"),
+		title,
+		source: sourceText,
+	}),
+	z.strictObject({
+		type: z.literal("batch"),
+		changes: z.array(singleChange).min(1).max(12),
+	}),
+]);
+export const manageProject = z.strictObject({
+	id: z.uuid(),
+	baseRevision: revision,
+	projectId: revision,
+	version: revision,
+	action: z.discriminatedUnion("type", [
+		z.strictObject({ type: z.literal("rename"), title }),
+		z.strictObject({ type: z.literal("delete") }),
+	]),
+});
+export type Project = {
+	id: number;
+	title: string;
+	latest: number;
+	version: number;
+	updatedAt: string;
+	size: Vec | null;
+};
+export type ProjectVersion = {
+	projectId: number;
+	revision: number;
+	title: string;
+	createdAt: string;
+	size: Vec | null;
+};
 export const change = z.discriminatedUnion("type", [
 	...proposalChange.options,
+
+	z.strictObject({
+		type: z.literal("openProject"),
+		projectId: revision,
+		revision,
+	}),
 	z.strictObject({ type: z.literal("restore"), revision }),
 	z.strictObject({ type: z.literal("new") }),
 	z.strictObject({ type: z.literal("undo") }),
@@ -171,6 +241,7 @@ export type Part = {
 	bbox_min: Vec;
 	bbox_max: Vec;
 	volume: number;
+	surface_area?: number;
 	tris: number;
 	watertight: boolean;
 	non_manifold_edges: number;
@@ -209,7 +280,9 @@ export type Report = {
 	isolated: string[];
 	checks: {
 		expected: Checks[number];
-		actual: number | string | Vec | null;
+		actual: number | string | number[] | null;
+		deviation?: number | number[];
+		hint?: string;
 		passed: boolean;
 	}[];
 };
@@ -220,6 +293,10 @@ export type HistoryEntry = {
 	createdAt: string;
 };
 export type Scene = HistoryEntry & {
+	brief?: Brief;
+	projectId: number;
+	projectTitle: string;
+	project: Project;
 	sceneId: string;
 	source: string;
 	sourceHash: string;
@@ -237,6 +314,8 @@ export type Scene = HistoryEntry & {
 	history: HistoryEntry[];
 };
 export type Signal = {
+	selectedId?: string | null;
+	libraryVersion?: number;
 	sceneId: string;
 	revision: number;
 	selected: string | null;

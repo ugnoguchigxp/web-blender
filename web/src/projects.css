@@ -1,0 +1,82 @@
+.projectShelf {
+	display: grid;
+	grid-template-columns: minmax(185px, 37%) 1fr;
+	border-top: 1px solid var(--line);
+}
+.projectShelf nav {
+	max-height: 64dvh;
+	overflow: auto;
+	border-right: 1px solid var(--line);
+}
+.projectShelf nav button {
+	display: flex;
+	justify-content: start;
+	text-align: left;
+	width: 100%;
+	height: auto;
+	padding: 10px;
+	white-space: normal;
+	gap: 10px;
+}
+.projectShelf nav img {
+	width: 64px;
+	height: 64px;
+	border-radius: 6px;
+}
+.projectShelf nav button[aria-pressed="true"] {
+	background: #344863;
+}
+.projectShelf small {
+	display: block;
+	color: var(--muted);
+	margin-top: 5px;
+}
+.projectShelf section {
+	min-width: 0;
+	padding: 14px;
+}
+.projectShelf .projectPreview {
+	width: 100%;
+	height: 32dvh;
+	object-fit: contain;
+}
+.projectShelf form,
+.projectShelf section div {
+	display: flex;
+	gap: 6px;
+	flex-wrap: wrap;
+	align-items: center;
+}
+.projectShelf input {
+	min-width: 0;
+	flex: 1;
+}
+.projectShelf select {
+	width: 100%;
+	min-width: 0;
+}
+.projectShelf section a {
+	color: var(--accent);
+	padding: 4px;
+}
+.projectShelf .primary {
+	margin-top: 12px;
+}
+button.projectTitle {
+	max-width: 25vw;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	display: block;
+	white-space: nowrap;
+}
+@media (max-width: 620px) {
+	.projectShelf {
+		grid-template-columns: 1fr;
+	}
+	.projectShelf nav {
+		max-height: 22dvh;
+	}
+	.projectShelf .projectPreview {
+		height: 20dvh;
+	}
+}

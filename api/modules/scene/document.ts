@@ -84,10 +84,14 @@ export function modify(
 		Change,
 		{
 			type:
+				| "batch"
+				| "updateStep"
 				| "restore"
 				| "constraints"
 				| "pivot"
 				| "new"
+				| "createProject"
+				| "openProject"
 				| "reorder"
 				| "undo"
 				| "redo";

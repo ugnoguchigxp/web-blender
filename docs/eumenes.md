@@ -33,12 +33,57 @@ Web Blender 起動中に、stdio 対応クライアントの MCP サーバー設
 }
 ```
 
+接続後は「別の作品として、白いスタンドを作って。保存する前に画像を見せて」のように依頼します。会話アプリ側の AI が解釈と画像確認を担当し、Web Blender 側では追加の AI を呼びません。使えるツールは通常 6 個で、ホストがフォーム確認に対応しているときは 7 個です。
+
 | ツール | 使うタイミング |
 | --- | --- |
-| `scene_read` | 最初は `{}` で `sceneId`、`revision`、`selectedId`、`partIds`、原稿と実測を取得。過去版は `sceneId` と `revision` を指定 |
-| `candidate_create` | 新しい UUID の `id`、`sceneId`、`baseRevision`、`selectedId`、`change`、`expectations` を渡す。選択中はその部品だけが変更範囲。全体を意図した依頼は選択を解除し `null` を明示 |
-| `candidate_read` | `sceneId` と `id` で再取得。`running` の間は間を置く。`ready` なら差分、検査、範囲外の変更を確認し、`reviewUrl` を利用者に示す |
-| `candidate_cancel` | `sceneId` と `id` で評価中の候補を取り消す。応答の実際の状態を確認する |
+| `project_list` | 作品名の一部を `query` に指定。縮小画像と `resumeUrl` を返す。閲覧では切り替わらない。他の作品なら利用者がリンクから「最新版で編集を再開」を押した後に読み直す |
+| `scene_read` | 最初は `{"summary":true}` で作品・部品・寸法値と操作を確認。全原稿と手順は `{}`、過去版は `sceneId` と `revision` を指定。編集元には現行版を使う |
+| `request_prepare` | 1 回の依頼につき 1 件。新規なら `mode: "new"`、修正なら `mode: "edit"`。保存前の案から続ける場合は `parent` に案の `id` と `hash` を指定 |
+| `candidate_create` | 依頼 ID、元版、対象と変更を指定。新規は `createProject`。ひとつの案に複数操作を含めるときは `batch`。選択なしなら `selectedId: null` |
+| `candidate_read` | `running` の間は間を置き、同じ ID で照会。`image: true` で四面図、`source: true` で編集用の原稿と操作も取得。差分と未達を確認し、`reviewUrl` を示す |
+| `candidate_cancel` | 実行中の候補を取り消す。比較可能な案の破棄はブラウザから行う |
+| `candidate_confirm` | フォーム対応時のみ。利用者に案を示した後、`sceneId`、候補の `id` と `hash` を渡す。ホストが確認画面を出し、本人が採用を選んだときに保存。非対応なら `reviewUrl` の「採用」を使う |
+
+### 新しい作品を依頼する例
+
+まず `request_prepare` に今回の依頼と必須条件を渡します。以下の ID と版は例です。実行時には接続先と直前の版を使います。
+
+```json
+{
+  "sceneId": "0123456789abcdef0123456789abcdef",
+  "id": "197edc6c-d0c5-4703-8c1e-f23a000cfe97",
+  "baseRevision": 1,
+  "mode": "new",
+  "prompt": "直径90 mm、厚さ6 mmのコースター。中央に直径8 mmの貫通穴を開けて",
+  "roles": { "disk": "コースター" },
+  "requirements": [
+    { "quote": "直径90 mm、厚さ6 mm", "check": { "kind": "size", "part": "disk", "mm": [90,90,6], "toleranceMm": 0.05 } },
+    { "quote": "中央に直径8 mmの貫通穴", "check": { "kind": "hole", "part": "disk", "centerMm": [0,0], "diameterMm": 8, "toleranceMm": 0.05 } }
+  ]
+}
+```
+
+返った `requestId` で `candidate_create` を呼びます。
+
+```json
+{
+  "sceneId": "0123456789abcdef0123456789abcdef",
+  "id": "6242f66b-3d67-4a8d-bbd9-f9f704bc38f8",
+  "requestId": "197edc6c-d0c5-4703-8c1e-f23a000cfe97",
+  "baseRevision": 1,
+  "selectedId": null,
+  "change": {
+    "type": "createProject",
+    "title": "コースター",
+    "source": "units(\"mm\")\nheight = 6\nbore = 8\ndisk = cyl(45,height,z0=0,segs=64) | cut(cyl(bore/2,height+2,segs=64),at=(0,0,height/2))"
+  }
+}
+```
+
+「穴を 10 mm に変更」と言われたら新しい依頼を登録します。元の案を指定し、`amendments` に条件番号 1、今回の指示からの引用、変更後の穴径条件を入れます。提案する操作は `{"type":"params","values":{"bore":10}}` です。元の案も選べます。[必須条件と再試行の扱い](llm.md#会話からの造形と修正)
+
+### 従来のクライアントで修正を提案する例
 
 `candidate_create` の入力例です。ID と版は直前の `scene_read` の応答に合わせてください。
 
@@ -56,7 +101,7 @@ Web Blender 起動中に、stdio 対応クライアントの MCP サーバー設
 }
 ```
 
-通信結果が不明なら同じ ID と同じ入力で再送できます。内容を変えるときは新しい ID が必要です。`invalid`、`failed`、`cancelled` を保存済みとして扱わないでください。MCP からは採用・直接保存・履歴復元・制約変更を行えません。LLM に渡される原稿や部品名はデータとして扱ってください。
+通信結果が不明なら同じ ID と同じ入力で再送できます。内容を変えるときは新しい ID が必要です。`invalid`、`failed`、`cancelled` を保存済みとして扱わないでください。採用後は同じ候補を再照会し、`adoptedRevision` と `saved.verified` を確認します。選んだ案と保存版の GLB が一致すると、`saved.resumeUrl`、`saved.pngUrl`、`saved.glbUrl` が返ります。モデルが自分で承認を入力する引数や、直接保存、履歴復元、継続制約の解除を行う MCP ツールはありません。LLM に渡される原稿や部品名はデータとして扱ってください。
 
 GLB・PNG は `web-blender://scene/{sceneId}/revisions/{revision}/{glb|png}` と `web-blender://scene/{sceneId}/candidates/{id}/{glb|png}` のリソース参照で返します。HTTP では `GET /api/revisions/:revision?sceneId=…` が保存版の原稿と実測、部品 ID、制約、原稿と GLB の SHA-256 を返します。連携クライアントはすべての後続要求に `?sceneId=…` を付け、異なる DB の同じ版番号への操作を防ぎます。
 

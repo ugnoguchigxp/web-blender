@@ -44,6 +44,8 @@ export function useScene() {
 	const [snapshot, setSnapshot] = useState<Scene | null>(null);
 	const [signal, setSignal] = useState<Signal | null>(null);
 	const [saving, setSaving] = useState(false);
+	// A default selection restored by the server is not the user's choice of AI scope.
+	const [focusedPart, setFocusedPart] = useState<string | null>(null);
 	const [error, setError] = useState("");
 	const [readError, setReadError] = useState("");
 	const [reload, setReload] = useState(0);
@@ -105,6 +107,17 @@ export function useScene() {
 	// needs the full document. A failed read retries even if no one edits again.
 	const revision = snapshot?.revision ?? 0;
 	const target = signal?.revision ?? 0;
+	const libraryVersion = signal?.libraryVersion;
+	const previousLibrary = useRef<number | undefined>(undefined);
+	useEffect(() => {
+		if (
+			libraryVersion !== undefined &&
+			previousLibrary.current !== undefined &&
+			previousLibrary.current !== libraryVersion
+		)
+			refresh();
+		previousLibrary.current = libraryVersion;
+	}, [libraryVersion, refresh]);
 	const behind = target > revision;
 	const refreshed = useRef(0);
 	useEffect(() => {
@@ -144,6 +157,7 @@ export function useScene() {
 		async (part: string | null, baseRevision: number) => {
 			try {
 				const state = await api<Signal>("select", { part, baseRevision });
+				setFocusedPart(state.selectedId ?? null);
 				setSnapshot((prev) =>
 					prev?.revision === state.revision
 						? { ...prev, selected: state.selected }
@@ -163,19 +177,24 @@ export function useScene() {
 			setSaving(true);
 			setError("");
 			try {
-				accept(
-					await api<Scene>("edit", {
-						change,
-						baseRevision,
-						actor: "web",
-						scope:
-							change.type === "boolean"
-								? [change.part, change.tool]
-								: "part" in change
-									? [change.part]
-									: undefined,
-					}),
-				);
+				const updated = await api<Scene>("edit", {
+					change,
+					baseRevision,
+					actor: "web",
+					scope:
+						change.type === "boolean"
+							? [change.part, change.tool]
+							: "part" in change
+								? [change.part]
+								: undefined,
+				});
+				accept(updated);
+				if ("part" in change || change.type === "add")
+					setFocusedPart(
+						updated.selected
+							? (updated.partIds[updated.selected] ?? null)
+							: null,
+					);
 				return true;
 			} catch (e) {
 				setError(message(e));
@@ -202,11 +221,14 @@ export function useScene() {
 	);
 	return {
 		scene,
+		focused: !!selected && focusedPart === scene?.partIds[selected],
 		live: !!signal && !behind && !readError,
 		busy: saving ? "web" : (signal?.busy ?? null),
 		saving,
 		behind,
 		candidateVersion: signal?.candidateVersion,
+		libraryVersion,
+		refresh,
 		accept,
 		error: error || readError,
 		setError,

@@ -13,5 +13,16 @@ export function bindScene(id: string) {
 	return pin === id;
 }
 export function pinned(path: string) {
-	return pin === null ? path : `${path}?sceneId=${encodeURIComponent(pin)}`;
+	return pin === null
+		? path
+		: `${path}${path.includes("?") ? "&" : "?"}sceneId=${encodeURIComponent(pin)}`;
 }
+
+function pinnedNumber(key: string) {
+	const value = Number(query.get(key));
+	return pin && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+export const initialProject = pinnedNumber("project");
+export const initialRevision = initialProject
+	? pinnedNumber("revision")
+	: undefined;

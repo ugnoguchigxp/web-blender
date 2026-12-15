@@ -71,6 +71,14 @@ async function run(input: EngineJob) {
 			!/\binsts=[1-9]/.test(observed.text.split("\n")[0] ?? "");
 		if (empty && !input.allowEmpty)
 			throw new Error("名前の付いた部品が必要です");
+		if (input.exportFile) {
+			if (empty) throw new Error("形状がありません");
+			await writeFile(
+				input.exportFile.path,
+				session.exportSceneBytes(input.exportFile.format),
+			);
+			return { ok: true };
+		}
 		const glbBytes = empty ? emptyGlb() : session.exportSceneBytes("glb");
 		const pngBytes = empty
 			? emptyPng

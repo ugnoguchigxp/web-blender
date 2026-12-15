@@ -5,6 +5,7 @@ import type {
 	CandidateSummary,
 } from "../../shared/schemas/candidate";
 import type { Report, Scene, Vec } from "../../shared/schemas/scene";
+import { DraftComparison, PartGuide } from "./DraftComparison";
 import { initialCandidate, pinned } from "./sceneLink";
 import { api } from "./useScene";
 
@@ -34,12 +35,26 @@ function checkDescription({ expected, actual }: Report["checks"][number]) {
 			"目標 接触",
 		];
 	}
-	if (expected.kind === "size") {
+	if (expected.kind === "hole" || expected.kind === "tray") {
+		const hole = expected.kind === "hole";
+		return [
+			expected.part +
+				(hole ? " の穴径（最小・最大）" : " の底厚・壁厚（4方向）"),
+			Array.isArray(actual)
+				? `${actual.map(rounded).join(" / ")} mm`
+				: "計測不能",
+			hole
+				? `目標 ${expected.diameterMm} mm`
+				: `目標 底 ${expected.bottomMm} mm・壁 ${expected.wallMm} mm`,
+		];
+	}
+	if (expected.kind === "size" || expected.kind === "bottom") {
 		const size = Array.isArray(actual)
 			? `${actual.map(rounded).join(" × ")} mm`
 			: "計測不能";
 		return [
-			`${expected.part} の外形寸法`,
+			expected.part +
+				(expected.kind === "bottom" ? " の下端の基準点" : " の外形寸法"),
 			size,
 			`目標 ${expected.mm.join(" × ")} mm`,
 		];
@@ -65,6 +80,7 @@ function checkDescription({ expected, actual }: Report["checks"][number]) {
 }
 
 export function CandidatePanel({
+	focused,
 	scene,
 	version,
 	busy,
@@ -73,6 +89,7 @@ export function CandidatePanel({
 	context,
 }: {
 	scene: Scene;
+	focused: boolean;
 	version: number | undefined;
 	busy: boolean;
 	preview: (candidate: Candidate | null) => void;
@@ -88,7 +105,16 @@ export function CandidatePanel({
 	const [refresh, setRefresh] = useState(0);
 	const [model, setModel] = useState<string | null | undefined>(undefined);
 	const [prompt, setPrompt] = useState("");
-	const [wholeScene, setWholeScene] = useState(false);
+	const [target, setTarget] = useState<"saved" | "new" | "draft">("saved");
+	const [scopeOverride, setScopeOverride] = useState<{
+		part: string | null;
+		whole: boolean;
+	}>();
+	const selectedPart = scene.selected
+		? (scene.partIds[scene.selected] ?? null)
+		: null;
+	const wholeScene =
+		scopeOverride?.part === selectedPart ? scopeOverride.whole : !focused;
 	const [elapsed, setElapsed] = useState(0);
 	const revision = scene.revision;
 	const id = requestedId ?? preferredCandidate(rows, revision);
@@ -151,13 +177,25 @@ export function CandidatePanel({
 		return () => window.clearInterval(tick);
 	}, [started]);
 	const current = item?.baseRevision === scene.revision;
-	const changedPart = current
-		? item?.differences.find(
-				(diff) =>
-					diff.id === item.selectedId &&
-					(diff.fields.includes("position") || diff.fields.includes("shape")),
-			)
-		: undefined;
+	const separate = !!item && item.project?.id === item.baseRevision + 1;
+	const editable = current && item?.status === "ready" && !!item.hash;
+	const fromDraft = target === "draft" && editable;
+	function chooseTarget(next: typeof target) {
+		// An incoming candidate can change the default selection while typing.
+		if (next === "draft") {
+			if (!editable) return;
+			setRequestedId(item.id);
+		}
+		setTarget(next);
+	}
+	const changedPart =
+		current && !separate && !item?.parent
+			? item?.differences.find(
+					(diff) =>
+						diff.id === item.selectedId &&
+						(diff.fields.includes("position") || diff.fields.includes("shape")),
+				)
+			: undefined;
 	const priorBottom = changedPart
 		? scene.report.parts[changedPart.previousName ?? changedPart.name]
 				?.bottomCenter
@@ -167,6 +205,8 @@ export function CandidatePanel({
 		: undefined;
 	const compared =
 		overlay &&
+		!separate &&
+		!item?.parent &&
 		current &&
 		item?.hash &&
 		["ready", "invalid"].includes(item.status)
@@ -179,22 +219,30 @@ export function CandidatePanel({
 
 	async function ask(event: FormEvent<HTMLFormElement>) {
 		event.preventDefault();
-		if (!prompt.trim() || sending || !model) return;
+		if (
+			!prompt.trim() ||
+			sending ||
+			!model ||
+			(target === "draft" && !editable)
+		)
+			return;
 		setSending(true);
 		setError("");
 		try {
-			const selectedId = scene.selected
-				? (scene.partIds[scene.selected] ?? null)
-				: null;
+			const selectedId =
+				target === "saved" && !wholeScene ? selectedPart : null;
 			const result = await api<Candidate>("assistant", {
 				id: crypto.randomUUID(),
 				baseRevision: scene.revision,
 				prompt,
 				selectedId,
 				selectedOnly: !!selectedId && !wholeScene,
-				...context(),
+				...(target === "saved" ? context() : {}),
+				newProject: target === "new",
+				parent: fromDraft ? { id: item.id, hash: item.hash } : undefined,
 			});
 			setRequestedId(result.id);
+			setTarget("draft");
 			setPrompt("");
 		} catch (e) {
 			setError(e instanceof Error ? e.message : "依頼を送信できません");
@@ -211,6 +259,7 @@ export function CandidatePanel({
 		setSending(true);
 		setError("");
 		setRequestedId(selected.id);
+		setTarget("saved");
 		try {
 			if (name === "adopt") {
 				const result = await api<{ revision: number; scene: Scene }>(
@@ -249,6 +298,19 @@ export function CandidatePanel({
 			{model && (
 				<section>
 					<form onSubmit={ask} className="assistantForm">
+						<label className="propertyControl">
+							依頼先
+							<select
+								value={target}
+								onChange={(e) => chooseTarget(e.target.value as typeof target)}
+							>
+								<option value="saved">編集中の作品</option>
+								<option value="new">新しい作品</option>
+								<option value="draft" disabled={!editable}>
+									表示中の案を調整
+								</option>
+							</select>
+						</label>
 						<label htmlFor="assistant-prompt">LLM に変更を依頼</label>
 						<textarea
 							id="assistant-prompt"
@@ -258,18 +320,23 @@ export function CandidatePanel({
 							onChange={(e) => setPrompt(e.target.value)}
 							required
 						/>
-						{scene.selected && (
+						{target === "saved" && scene.selected && (
 							<label className="propertyControl">
 								<span>
-									{wholeScene ? "シーン全体" : `対象 ${scene.selected}`}
+									{wholeScene ? "対象を自動判定" : `対象 ${scene.selected}`}
 								</span>
 								<span>
 									<input
 										type="checkbox"
 										checked={wholeScene}
-										onChange={(e) => setWholeScene(e.target.checked)}
+										onChange={(e) =>
+											setScopeOverride({
+												part: selectedPart,
+												whole: e.target.checked,
+											})
+										}
 									/>{" "}
-									全体を許可
+									AI に任せる
 								</span>
 							</label>
 						)}
@@ -277,12 +344,19 @@ export function CandidatePanel({
 							<button
 								type="submit"
 								className="primary"
-								disabled={busy || sending || !prompt.trim()}
+								disabled={
+									busy ||
+									sending ||
+									!prompt.trim() ||
+									(target === "draft" && !editable)
+								}
 							>
 								候補を作る
 							</button>
 						</div>
-						<small>依頼・原稿・表示画像を OpenAI の {model} に送ります。</small>
+						<small>
+							依頼・設計情報・確認画像を OpenAI の {model} に送ります。
+						</small>
 					</form>
 				</section>
 			)}
@@ -297,6 +371,7 @@ export function CandidatePanel({
 							value={id ?? ""}
 							onChange={(e) => {
 								setRequestedId(e.target.value || undefined);
+								setTarget("saved");
 								setError("");
 							}}
 						>
@@ -318,16 +393,112 @@ export function CandidatePanel({
 			)}
 			{item && (
 				<section className="candidateDetail">
+					{item.project && (
+						<strong>
+							{separate ? "新しい作品 ・ " : ""}
+							{item.project.title}
+						</strong>
+					)}
 					{item.prompt && <p className="candidatePrompt">{item.prompt}</p>}
 					<p role="status">
-						{labels[item.status]} · 元版 r{item.baseRevision}
+						{item.question ? "確認が必要です" : labels[item.status]} · 元版 r
+						{item.baseRevision}
 						{item.status === "running" && ` · ${elapsed} 秒`}
 						{item.adoptedRevision ? ` · 採用 r${item.adoptedRevision}` : ""}
 					</p>
 					{item.error && <p className="warn">{item.error}</p>}
+					{item.question && (
+						<>
+							<p>{item.question}</p>
+							{!item.newProject && (
+								<PartGuide base={item.baseRevision} parent={item.parent?.id} />
+							)}
+						</>
+					)}
+					{current &&
+						model &&
+						["failed", "invalid"].includes(item.status) &&
+						item.prompt && (
+							<button
+								type="button"
+								onClick={() => {
+									setPrompt(
+										item.question
+											? `${item.prompt}\n質問　${item.question}\n回答　`
+											: (item.prompt ?? ""),
+									);
+									if (item.parent) {
+										setRequestedId(item.parent.id);
+										setTarget("draft");
+									} else setTarget(item.newProject ? "new" : "saved");
+									document.getElementById("assistant-prompt")?.focus();
+								}}
+							>
+								{item.question ? "回答を添えて続ける" : "依頼を見直す"}
+							</button>
+						)}
+					{item.attempts && item.attempts > 1 && (
+						<small>試行 {item.attempts} 回</small>
+					)}
+					{item.review && item.review.summary !== item.error ? (
+						<p>{item.review.summary}</p>
+					) : (
+						!item.review &&
+						item.report && (
+							<small>
+								外観の確認記録はありません。四面図をご確認ください。
+							</small>
+						)
+					)}
+					{item.hash &&
+						(!item.registered || !item.brief?.requirements.length) && (
+							<small>今回の依頼に対応する必須の実測条件は未登録です。</small>
+						)}
+					{!!item.brief?.assumptions.length && (
+						<details className="draftNotes">
+							<summary>AI が仮に決めたこと</summary>
+							{item.brief.assumptions.map((text) => (
+								<p key={text}>{text}</p>
+							))}
+						</details>
+					)}
+					{item.brief?.changes.map((edit) => (
+						<p key={edit.index} className="warn">
+							条件変更「{edit.previous.quote}」→「{edit.quote}」
+						</p>
+					))}
+					{item.adoptedRevision && (
+						<div className="candidateActions">
+							<a
+								href={pinned(
+									"/?project=" +
+										item.project?.id +
+										"&revision=" +
+										item.adoptedRevision,
+								)}
+							>
+								保存版を開く
+							</a>
+							<a
+								href={pinned(`/api/revisions/${item.adoptedRevision}/glb`)}
+								download
+							>
+								3D ファイル
+							</a>
+							<a
+								href={pinned(`/api/revisions/${item.adoptedRevision}/png`)}
+								download
+							>
+								四面図
+							</a>
+						</div>
+					)}
 					{!current && ["ready", "invalid", "failed"].includes(item.status) && (
 						<p className="warn">
-							現行版は r{scene.revision} です。採用するには再評価してください。
+							現行版は r{scene.revision} です。
+							{item.parent || item.requestId
+								? "最新の作品を確認して改めて依頼してください。"
+								: "採用するには再評価してください。"}
 						</p>
 					)}
 					{item.hash && ["ready", "invalid"].includes(item.status) && (
@@ -336,7 +507,37 @@ export function CandidatePanel({
 								src={pinned(`/api/candidates/${item.id}/files/png`)}
 								alt="候補の四面図"
 							/>
-							{current && (
+							{(item.parent || (!separate && item.brief && item.previous)) && (
+								<DraftComparison
+									key={item.id}
+									id={item.id}
+									parent={item.parent?.id}
+									base={item.baseRevision}
+								/>
+							)}
+							{item.parent && (
+								<button
+									type="button"
+									onClick={() => {
+										setTarget("saved");
+										setRequestedId(item.parent?.id);
+									}}
+								>
+									前の案を見る
+								</button>
+							)}
+							{model && editable && (
+								<button
+									type="button"
+									onClick={() => {
+										chooseTarget("draft");
+										document.getElementById("assistant-prompt")?.focus();
+									}}
+								>
+									この案を調整
+								</button>
+							)}
+							{current && !separate && !item.parent && (
 								<label className="propertyControl">
 									候補を緑の輪郭で重ねる
 									<input
@@ -347,6 +548,13 @@ export function CandidatePanel({
 								</label>
 							)}
 						</>
+					)}
+					{item.parent && (
+						<small>
+							保存版からの変更　
+							{item.cumulativeDifferences?.map((d) => d.name).join("、") ||
+								"なし"}
+						</small>
 					)}
 					{item.differences.map((diff) => (
 						<div className="candidateDifference" key={diff.id}>
@@ -433,6 +641,8 @@ export function CandidatePanel({
 							</button>
 						)}
 						{!current &&
+							!item.parent &&
+							!item.requestId &&
 							["ready", "invalid", "failed"].includes(item.status) && (
 								<button
 									type="button"

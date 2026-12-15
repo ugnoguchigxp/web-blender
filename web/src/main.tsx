@@ -9,6 +9,8 @@ import {
 	CodeXml,
 	Cylinder,
 	Download,
+	Eye,
+	EyeOff,
 	Focus,
 	GitCompareArrows,
 	Grid3X3,
@@ -38,7 +40,7 @@ import { CandidatePanel } from "./CandidatePanel";
 import { Dialog } from "./Dialog";
 import { Inspector } from "./Inspector";
 import { PrimitiveForm } from "./Modeling";
-import { initialCandidate, pinned } from "./sceneLink";
+import { initialCandidate, initialProject, pinned } from "./sceneLink";
 import { useScene } from "./useScene";
 import { type Mode, type View, viewport } from "./viewport";
 import "./main.css";
@@ -64,7 +66,11 @@ function actor(name: string) {
 	if (name === "assistant") return "AI";
 	return name === "web" ? "ブラウザ" : name === "cli" ? "CLI" : "Studio";
 }
+
+import { ProjectLibrary } from "./ProjectLibrary";
+
 function Studio() {
+	const [library, showLibrary] = useState(!!initialProject);
 	const {
 		scene,
 		error,
@@ -76,12 +82,23 @@ function Studio() {
 		edit,
 		setError,
 		candidateVersion,
+		libraryVersion,
+		focused,
+		refresh,
 		accept,
 	} = useScene();
 	const canvas = useRef<HTMLCanvasElement>(null);
 	const view = useRef<ReturnType<typeof viewport> | null>(null);
 	const [loaded, setLoaded] = useState(0);
 	const [mode, setMode] = useState<Mode>("select");
+	const [visibility, setVisibility] = useState<{
+		revision: number;
+		hidden: string[];
+	}>();
+	const hidden =
+		visibility && visibility.revision === scene?.revision
+			? visibility.hidden
+			: undefined;
 	const [grid, setGrid] = useState(true);
 	const [wire, setWire] = useState(false);
 	const [parallel, setParallel] = useState(false);
@@ -138,6 +155,9 @@ function Studio() {
 		}
 	}, [ready, select, edit, setError]);
 	useEffect(() => {
+		if (ready) view.current?.hide(hidden ?? []);
+	}, [hidden, ready]);
+	useEffect(() => {
 		if (!ready || !scene || !view.current) return;
 		const current = view.current;
 		current.load(scene).catch((e) => {
@@ -185,7 +205,7 @@ function Studio() {
 	}, [ready, parallel, dimensions, translucent, snap, section]);
 	useEffect(() => {
 		function key(e: KeyboardEvent) {
-			if (scriptOpen || restore || primitiveOpen) return;
+			if (library || scriptOpen || restore || primitiveOpen) return;
 			if (e.key === "Escape") {
 				view.current?.cancelGesture();
 				setMenu(false);
@@ -208,7 +228,7 @@ function Studio() {
 		}
 		window.addEventListener("keydown", key);
 		return () => window.removeEventListener("keydown", key);
-	}, [scriptOpen, restore, primitiveOpen]);
+	}, [library, scriptOpen, restore, primitiveOpen]);
 	if (!scene)
 		return <main className="splash">{error || "シーンに接続中…"}</main>;
 	const parts = Object.entries(scene.report.parts);
@@ -246,7 +266,15 @@ function Studio() {
 					Forma<span className="word">Studio</span>
 				</div>
 				<i className="sep" />
-				<span className="sceneTitle">Scene 01</span>
+				<button
+					type="button"
+					className="projectTitle"
+					aria-label="作品ライブラリ"
+					title={scene.project.title}
+					onClick={() => showLibrary(true)}
+				>
+					作品一覧 · {scene.project.title}
+				</button>
 				<span className="tag" data-testid="revision">
 					r{scene.revision}
 				</span>
@@ -307,20 +335,41 @@ function Studio() {
 							オブジェクト
 						</div>
 						{parts.map(([name, p]) => (
-							<button
-								type="button"
-								key={name}
-								aria-pressed={selected === name}
-								className="treeItem"
-								onClick={() => {
-									void select(name, scene.revision);
-									setPanel("");
-								}}
-							>
-								<Box size={15} />
-								<span>{name}</span>
-								<small>{p.tris}</small>
-							</button>
+							<div className="treePart" key={name}>
+								<button
+									type="button"
+									aria-pressed={selected === name}
+									className="treeItem"
+									onClick={() => {
+										void select(name, scene.revision);
+										setPanel("");
+									}}
+								>
+									<Box size={15} />
+									<span>{name}</span>
+									<small>{p.tris}</small>
+								</button>
+								<button
+									type="button"
+									title={hidden?.includes(name) ? "表示" : "非表示"}
+									aria-label={`表示を切り替える ・ ${name}`}
+									aria-pressed={!hidden?.includes(name)}
+									onClick={() =>
+										setVisibility({
+											revision: scene.revision,
+											hidden: hidden?.includes(name)
+												? hidden.filter((n) => n !== name)
+												: [...(hidden ?? []), name],
+										})
+									}
+								>
+									{hidden?.includes(name) ? (
+										<EyeOff size={14} />
+									) : (
+										<Eye size={14} />
+									)}
+								</button>
+							</div>
 						))}
 					</div>
 					<h2>
@@ -620,6 +669,7 @@ function Studio() {
 				</div>
 				{candidatesOpen ? (
 					<CandidatePanel
+						focused={focused}
 						scene={scene}
 						version={candidateVersion}
 						busy={pending}
@@ -768,6 +818,18 @@ function Studio() {
 						</button>
 					</div>
 				</Dialog>
+			)}
+			{library && (
+				<ProjectLibrary
+					scene={scene}
+					epoch={libraryVersion}
+					busy={pending || !live}
+					dirty={dirty}
+					edit={edit}
+					close={() => showLibrary(false)}
+					error={error}
+					refresh={refresh}
+				/>
 			)}
 			{restore !== null && (
 				<Dialog

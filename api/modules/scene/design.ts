@@ -1,3 +1,4 @@
+import type { Brief } from "../../../shared/schemas/candidate";
 import type {
 	Checks,
 	GeometryChange,
@@ -11,6 +12,7 @@ import { type PartMesh, sameShape } from "./mesh";
 export type Recipe = { source: string; steps: GeometryChange[] };
 
 export type Design = {
+	brief?: Brief;
 	partIds: Record<string, string>;
 	constraints: Checks;
 	pivots: Record<string, RotationPivot>;
@@ -40,15 +42,19 @@ export function resolvePart(parts: Design["partIds"], ref: string) {
 	return name;
 }
 
+export function mapCheck(
+	check: Checks[number],
+	resolve: (ref: string) => string,
+): Checks[number] {
+	return check.kind === "contact"
+		? { ...check, a: resolve(check.a), b: resolve(check.b) }
+		: { ...check, part: resolve(check.part) };
+}
 export function mapChecks(
 	checks: Checks,
 	resolve: (part: string) => string,
 ): Checks {
-	return checks.map((check) =>
-		check.kind === "contact"
-			? { ...check, a: resolve(check.a), b: resolve(check.b) }
-			: { ...check, part: resolve(check.part) },
-	);
+	return checks.map((check) => mapCheck(check, resolve));
 }
 
 export function partIds(
@@ -56,12 +62,23 @@ export function partIds(
 	names: string[],
 	revision: number,
 ) {
+	// All descendants of a draft share the same prospective revision. A renamed
+	// part may still own the ID derived from a newly added part's name.
+	const used = new Set(Object.values(previous));
+	const prefix = `part-${revision}-`;
 	return Object.fromEntries(
 		names.map((name) => {
 			const existing = Object.hasOwn(previous, name)
 				? previous[name]
 				: undefined;
-			return [name, existing ?? `part-${revision}-${name}`];
+			if (existing !== undefined) return [name, existing];
+			let id = prefix + name;
+			for (let n = 2; used.has(id); n++) {
+				const suffix = `_${n}`;
+				id = prefix + name.slice(0, 64 - suffix.length) + suffix;
+			}
+			used.add(id);
+			return [name, id];
 		}),
 	);
 }
@@ -101,13 +118,17 @@ type Compared = {
 	pivots?: Design["pivots"];
 };
 
+export function namesById(ids: Design["partIds"]) {
+	const entries = Object.entries(ids);
+	const names = new Map(entries.map(([name, id]) => [id, name]));
+	if (names.size !== entries.length)
+		throw new StudioError("部品 ID が重複しているため変更範囲を確認できません");
+	return names;
+}
+
 export function compareParts(before: Compared, after: Compared) {
-	const oldNames = new Map(
-		Object.entries(before.ids).map(([name, id]) => [id, name]),
-	);
-	const newNames = new Map(
-		Object.entries(after.ids).map(([name, id]) => [id, name]),
-	);
+	const oldNames = namesById(before.ids);
+	const newNames = namesById(after.ids);
 	const differences: PartDifference[] = [];
 	for (const id of new Set([...oldNames.keys(), ...newNames.keys()])) {
 		const old = oldNames.get(id),

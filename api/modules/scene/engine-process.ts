@@ -13,6 +13,7 @@ export type EngineJob = {
 	allowEmpty: boolean;
 	glb: string;
 	png: string;
+	exportFile?: { path: string; format: "obj" | "3mf" | "stl" | "step" };
 };
 export const diagnosticLimit = 4 * 1024 * 1024;
 

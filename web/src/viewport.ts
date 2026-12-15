@@ -25,7 +25,7 @@ const views = {
 } satisfies Record<string, Vec>;
 export type View = keyof typeof views;
 const V = T.Vector3;
-function clean(root: T.Object3D) {
+export function clean(root: T.Object3D) {
 	root.traverse((o) => {
 		if (o instanceof T.Mesh || o instanceof T.Line) {
 			o.geometry.dispose();
@@ -35,7 +35,7 @@ function clean(root: T.Object3D) {
 	root.removeFromParent();
 }
 
-async function loadGlb(url: string, signal: AbortSignal) {
+export async function loadGlb(url: string, signal: AbortSignal) {
 	const response = await fetch(pinned(url), {
 		signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
 	});
@@ -168,13 +168,15 @@ export function viewport(
 		resetPivot();
 		updateShadows();
 	}
+	let hidden = new Set<string>();
 	function configure() {
 		cancelGesture();
 		schedule();
 		release();
 		tool.detach();
-		const part = focus && data?.report.parts[focus];
-		const node = focus ? nodes.get(focus) : undefined;
+		for (const [name, node] of nodes) node.visible = !hidden.has(name);
+		const node = focus && !hidden.has(focus) ? nodes.get(focus) : undefined;
+		const part = node && focus && data?.report.parts[focus];
 		tool.enabled = interactive && mode !== "select" && !!node;
 		dimensions.visible = showDimensions && !!part;
 		if (part) {
@@ -264,7 +266,10 @@ export function viewport(
 			),
 			camera,
 		);
-		const hits = ray.intersectObjects([...nodes.values()], true);
+		const hits = ray.intersectObjects(
+			[...nodes.values()].filter((node) => node.visible),
+			true,
+		);
 		let object: T.Object3D | null =
 			hits.find((h) => h.object instanceof T.Mesh)?.object ?? null;
 		while (object && !names.has(object)) object = object.parent;
@@ -482,6 +487,11 @@ export function viewport(
 			if (!on) cancelGesture();
 			interactive = on;
 			tool.enabled = on && mode !== "select" && held !== null;
+		},
+		hide(names: string[]) {
+			hidden = new Set(names);
+			configure();
+			updateShadows();
 		},
 		grid(on: boolean) {
 			if (grid.visible === on) return;

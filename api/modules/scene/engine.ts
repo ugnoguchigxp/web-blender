@@ -13,6 +13,7 @@ import { StudioError } from "./document";
 import { createEngineProcesses, type EngineProcesses } from "./engine-process";
 import { readSlope, sectionRequests } from "./measurements";
 import { meshes, type PartMesh } from "./mesh";
+import { glbProbe, measureInterior } from "./probe";
 
 export const engine = `sculta-3d@${dependencies["sculta-3d"]}`;
 const triple = z.tuple([z.number(), z.number(), z.number()]);
@@ -36,6 +37,7 @@ const observation = z.object({
 			bbox_min: triple,
 			bbox_max: triple,
 			volume: z.number().positive(),
+			surface_area: z.number().nonnegative().optional(),
 			tris: z.number().positive(),
 			watertight: z.literal(true),
 			non_manifold_edges: z.literal(0),
@@ -63,7 +65,7 @@ const observation = z.object({
 	}),
 });
 
-function inspect(raw: unknown, checks: Checks, allowEmpty: boolean): Report {
+function inspect(raw: unknown, allowEmpty: boolean): Report {
 	const parsed = observation.safeParse(raw);
 	if (!parsed.success)
 		throw new StudioError(
@@ -96,7 +98,34 @@ function inspect(raw: unknown, checks: Checks, allowEmpty: boolean): Report {
 			.filter((c) => c.kind === "FlushContact")
 			.flatMap((c) => [c.a, c.b]),
 	);
-	const results = checks.map((expected) => {
+	return {
+		parts,
+		warnings,
+		contacts,
+		findings,
+		executionQueries,
+		sections,
+		queries: sections.flatMap((section) =>
+			section.text ? [section.text] : [],
+		),
+		isolated:
+			names.length > 1 ? names.filter((name) => !touching.has(name)) : [],
+		checks: [],
+	};
+}
+
+async function measure(
+	report: Report,
+	checks: Checks,
+	glb: Buffer,
+): Promise<Report["checks"]> {
+	const { parts, contacts, sections = [] } = report;
+	const probe =
+		checks.some((c) => c.kind === "hole" || c.kind === "tray") &&
+		Object.keys(parts).length
+			? await glbProbe(glb)
+			: undefined;
+	return checks.map((expected) => {
 		if (expected.kind === "contact") {
 			const { a, b } = expected;
 			const actual =
@@ -105,9 +134,13 @@ function inspect(raw: unknown, checks: Checks, allowEmpty: boolean): Report {
 				)?.kind ?? null;
 			return { expected, actual, passed: actual === "FlushContact" };
 		}
-		if (expected.kind === "size") {
+		if (expected.kind === "hole" || expected.kind === "tray")
+			return measureInterior(probe, expected, parts[expected.part]);
+		if (expected.kind === "size" || expected.kind === "bottom") {
 			const actual = Object.hasOwn(parts, expected.part)
-				? (parts[expected.part]?.size ?? null)
+				? (parts[expected.part]?.[
+						expected.kind === "size" ? "size" : "bottomCenter"
+					] ?? null)
 				: null;
 			return {
 				expected,
@@ -134,22 +167,47 @@ function inspect(raw: unknown, checks: Checks, allowEmpty: boolean): Report {
 				Math.abs(actual - expected.degrees) <= expected.toleranceDeg,
 		};
 	});
-	return {
-		parts,
-		warnings,
-		contacts,
-		findings,
-		executionQueries,
-		sections,
-		queries: sections.flatMap((section) =>
-			section.text ? [section.text] : [],
-		),
-		isolated:
-			names.length > 1 ? names.filter((name) => !touching.has(name)) : [],
-		checks: results,
-	};
 }
-
+function explainCheck(check: Report["checks"][number]) {
+	const { expected, actual, passed } = check;
+	if (passed) return check;
+	if (expected.kind === "contact")
+		return { ...check, hint: "接触面の位置、隙間、重なりを確認してください" };
+	if (actual === null)
+		return {
+			...check,
+			hint: "計測不能です。部品と、測定位置が形状の内側にあるか確認してください",
+		};
+	const delta = (a: number, b: number) => Number((a - b).toFixed(5));
+	if (
+		typeof actual === "number" &&
+		(expected.kind === "section" || expected.kind === "slope")
+	)
+		return {
+			...check,
+			deviation: delta(
+				actual,
+				expected.kind === "section" ? expected.loops : expected.degrees,
+			),
+		};
+	if (Array.isArray(actual)) {
+		const deviation = actual.map((n, i) => {
+			switch (expected.kind) {
+				case "tray":
+					return delta(n, i === 0 ? expected.bottomMm : expected.wallMm);
+				case "hole":
+					return delta(n, expected.diameterMm);
+				case "bottom":
+				case "size":
+					return delta(n, expected.mm[i] ?? 0);
+				default:
+					throw new StudioError("計測値の形式が一致しません");
+			}
+		});
+		return { ...check, deviation };
+	}
+	return check;
+}
 export function requireChecks(report: Report) {
 	if (report.checks.some((result) => !result.passed))
 		throw new StudioError("指定した条件を満たしていません", 422, report);
@@ -162,6 +220,38 @@ async function artifact(path: string) {
 	return readFile(path);
 }
 
+export async function exportModel(
+	source: string,
+	format: "obj" | "3mf" | "stl" | "step",
+	processes?: EngineProcesses,
+	signal?: AbortSignal,
+) {
+	sourceText.parse(source);
+	const dir = await mkdtemp(join(tmpdir(), "wb-export-"));
+	try {
+		const pool = processes ?? createEngineProcesses();
+		const path = join(dir, `export.${format}`);
+		const result = await pool
+			.run(
+				{
+					source,
+					steps: [],
+					requested: [],
+					allowEmpty: false,
+					glb: "",
+					png: "",
+					exportFile: { path, format },
+				},
+				signal,
+			)
+			.finally(() => (processes ? undefined : pool.close()));
+		if (JSON.parse(result).ok !== true)
+			throw new StudioError("この版を書き出せません", 422);
+		return await artifact(path);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}
 export async function evaluate(
 	source: string,
 	checks: Checks = [],
@@ -210,8 +300,8 @@ export async function evaluate(
 				String(raw?.error ?? "形状を生成できません").slice(0, 500),
 			);
 
-		const report = inspect(raw, checks, options.allowEmpty === true);
-		if (options.enforceChecks !== false) requireChecks(report);
+		const report = inspect(raw, options.allowEmpty === true);
+
 		const glbBytes = await artifact(glb);
 		const partMeshes = Object.keys(report.parts).length
 			? meshes(glbBytes)
@@ -224,6 +314,8 @@ export async function evaluate(
 				});
 			part.bottomCenter = mesh.bottomCenter;
 		}
+		report.checks = (await measure(report, checks, glbBytes)).map(explainCheck);
+		if (options.enforceChecks !== false) requireChecks(report);
 		return {
 			engine,
 			source: raw.source,

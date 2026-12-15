@@ -1186,3 +1186,187 @@ test("select a part, compare and discard a browser request, then adopt and resto
 	expect(restored.ok()).toBe(true);
 	expect(await restored.body()).toEqual(await original.body());
 });
+
+test("create and adjust an unselected draft twice, compare, adopt once and reopen the exact version", async ({
+	page,
+}) => {
+	test.skip(
+		collaboration !== "fixed",
+		"Uses the local multi-turn model fixture",
+	);
+	test.setTimeout(60000);
+	const read = (): Scene => cli(["scene"]);
+	const base = read();
+	await page.goto(origin);
+	await candidateButton(page).click();
+	const panel = page.locator(".candidatePanel");
+	await panel.getByRole("combobox", { name: "依頼先" }).selectOption("new");
+	let parent: Candidate | undefined;
+	for (const [index, prompt] of [
+		"卓上スタンドを作って",
+		"背板を少し起こして",
+		"今の半分だけ戻して",
+	].entries()) {
+		await panel.getByLabel("LLM に変更を依頼").fill(prompt);
+		const posted = page.waitForResponse(
+			(r) =>
+				r.url().includes("/api/assistant?") && r.request().method() === "POST",
+		);
+		await panel.getByRole("button", { name: "候補を作る" }).click();
+		const response = await posted;
+		expect(response.status()).toBe(202);
+		const request = assistantRequest.parse(response.request().postDataJSON());
+		expect(request.selectedId).toBeNull();
+		expect(request.parent).toEqual(
+			parent ? { id: parent.id, hash: parent.hash } : undefined,
+		);
+		expect(request.image).toBeUndefined();
+		await expect(panel.locator(".candidatePrompt")).toHaveText(prompt);
+		await expect(panel.getByRole("status")).toContainText("比較できます");
+		const candidate: Candidate = await (
+			await page.request.get(`${origin}/api/candidates/${request.id}`)
+		).json();
+		expect(candidate.context?.params.angle).toBe([15, 11, 13][index]);
+		if (index) {
+			await expect(
+				panel.getByAltText("同じ倍率で斜めと横から比較"),
+			).toBeVisible({ timeout: 12000 });
+			expect(candidate.differences.map((d) => d.name)).toEqual(["rest"]);
+		}
+		expect(read()).toMatchObject({
+			revision: base.revision,
+			selected: base.selected,
+			projectId: base.projectId,
+		});
+		parent = candidate;
+	}
+	if (!parent) throw Error("Missing proposed draft");
+	await page.goto(`${origin}/?sceneId=${base.sceneId}&candidate=${parent.id}`);
+	await panel.getByRole("button", { name: "採用", exact: true }).click();
+	await expect(panel.getByRole("status")).toContainText("採用済み");
+	const saved = read();
+	expect(saved).toMatchObject({
+		revision: base.revision + 1,
+		projectTitle: "会話で作ったスタンド",
+		params: { angle: 13 },
+	});
+	expect(
+		createHash("sha256")
+			.update(await revisionGlb(page, saved.revision))
+			.digest("hex"),
+	).toBe(parent?.glbHash);
+	const resume = await panel
+		.getByRole("link", { name: "保存版を開く" })
+		.getAttribute("href");
+	expect(resume).toContain(`project=${saved.projectId}`);
+	await panel.getByRole("link", { name: "保存版を開く" }).click();
+	await expect(
+		page.getByRole("dialog", { name: "作品ライブラリ" }),
+	).toBeVisible();
+	await expect(page.getByLabel("保存版", { exact: true })).toHaveValue(
+		String(saved.revision),
+	);
+	await page.goto(
+		origin +
+			"/?sceneId=" +
+			base.sceneId +
+			"&project=" +
+			base.projectId +
+			"&revision=" +
+			base.revision,
+	);
+	await expect(page.getByLabel("保存版", { exact: true })).toHaveValue(
+		String(base.revision),
+	);
+	expect(read().revision).toBe(saved.revision);
+	await page.getByRole("button", { name: "最新版で編集を再開" }).click();
+	await expect.poll(() => read().projectId).toBe(base.projectId);
+});
+
+test("a concurrent proposal cannot redirect an adjustment to a different draft", async ({
+	page,
+}) => {
+	test.skip(
+		collaboration !== "fixed",
+		"Uses the local multi-turn model fixture",
+	);
+	const current: Scene = cli(["scene"]);
+	const source = await readFile("examples/stand.forma", "utf8");
+	const base: Scene = cli(["edit", "-", "--base", String(current.revision)], {
+		type: "createProject",
+		title: "比較元",
+		source,
+	});
+	const propose = async (prefix: string) => {
+		// The list uses descending ID as a tiebreaker for simultaneous requests.
+		const id = prefix + crypto.randomUUID().slice(prefix.length);
+		const response = await page.request.post(
+			`${origin}/api/candidates?sceneId=${base.sceneId}`,
+			{
+				data: {
+					id,
+					baseRevision: base.revision,
+					actor: "cli",
+					selectedId: null,
+					change: { type: "createProject", title: prefix, source },
+				},
+			},
+		);
+		expect(response.status()).toBe(202);
+		return id;
+	};
+	const first = await propose("111111");
+	await page.goto(origin);
+	await candidateButton(page).click();
+	const panel = page.locator(".candidatePanel");
+	const choices = panel.getByRole("combobox", { name: "候補", exact: true });
+	await expect(choices).toHaveValue(first);
+	await panel.getByRole("button", { name: "この案を調整" }).click();
+	const second = await propose("222222");
+	await expect(choices.locator(`option[value="${second}"]`)).toHaveCount(1);
+	await expect(choices).toHaveValue(first);
+	await choices.selectOption("");
+	await expect(choices).toHaveValue(second);
+	await expect(panel.getByRole("status")).toContainText("比較できます");
+	await panel.getByRole("combobox", { name: "依頼先" }).selectOption("draft");
+	await panel.getByLabel("LLM に変更を依頼").fill("背板を少し起こして");
+	const third = await propose("333333");
+	await expect(choices.locator(`option[value="${third}"]`)).toHaveCount(1);
+	await expect(choices).toHaveValue(second);
+	const posted = page.waitForResponse(
+		(r) =>
+			r.url().includes("/api/assistant?") && r.request().method() === "POST",
+	);
+	await panel.getByRole("button", { name: "候補を作る" }).click();
+	const response = await posted;
+	expect(response.status()).toBe(202);
+	expect(
+		assistantRequest.parse(response.request().postDataJSON()).parent?.id,
+	).toBe(second);
+	await expect(panel.getByRole("status")).toContainText("比較できます");
+	expect(cli(["scene"]).revision).toBe(base.revision);
+});
+
+test("a question about unselected parts shows the numbered front view and retains the original request", async ({
+	page,
+}) => {
+	test.skip(
+		collaboration !== "fixed",
+		"Uses the local multi-turn model fixture",
+	);
+	const base: Scene = cli(["scene"]);
+	await page.goto(origin);
+	await candidateButton(page).click();
+	const panel = page.locator(".candidatePanel");
+	const input = panel.getByLabel("LLM に変更を依頼");
+	await input.fill("片方だけ少し変えて");
+	await panel.getByRole("button", { name: "候補を作る" }).click();
+	await expect(panel.getByRole("status")).toContainText("確認が必要");
+	await expect(panel.getByAltText(/部品番号を付けた正面図/)).toBeVisible();
+	await expect(
+		panel.getByRole("button", { name: "採用", exact: true }),
+	).toHaveCount(0);
+	await panel.getByRole("button", { name: "回答を添えて続ける" }).click();
+	await expect(input).toHaveValue(/片方だけ少し変えて.*回答/s);
+	expect(cli(["scene"]).revision).toBe(base.revision);
+});

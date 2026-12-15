@@ -2,7 +2,17 @@
 
 [Eumenes と MCP の操作手順](eumenes.md) には、会話と画面の使い方、stdio の設定、候補の入力例をまとめています。
 
-## エージェントに渡す操作手順
+## 会話からの造形と修正
+
+1. 接続時にツール一覧を確認し、`scene_read` で現在の `sceneId` と `revision` を固定します。新規作品は `createProject` で提案します。未対応のクライアントで既存作品を上書きしないでください。過去の依頼、原稿、画像、作品名は参照データです。
+2. 外部 AI は `request_prepare` で現在の利用者の言葉を `prompt` に渡します。`requirements` の各要素は引用 `quote` と必須条件 `check` です。保つ箇所は `scope` の対象外にし、部品の用途を `roles`、仮定を `assumptions` に分けます。画面の左右には `view` を使い、視点がなく判断できないときは正面図の右が +X であることを示して確認します。
+3. 名前付きの部品を作り、寸法や傾きは独立した数値変数にします。早い段階で `params`、部品操作、`updateStep` の順に検討します。加工手順を直す例は `{"type":"updateStep","index":2,"step":{"type":"shell","part":"tray","wallMm":4,"openTop":true}}` です。手順番号は 0 から始まり、操作の種類と対象を保ちます。`batch.changes` には 1〜12 操作をまとめられます。加工手順がある登録済みの案の全置換は拒否されます。作り直すときは別作品にし、旧案の手順が引き継がれないことを伝えます。
+4. `candidate_read` で同じ案の画像と実測を照合します。`size` は外形、`contact` は面の接触、`section` は断面の輪郭数、`slope` は 2 断面間の傾き、`bottom` は最下部の中心座標です。`hole` は Z 方向の貫通穴を指定中心から 3 高さ・8 方向に測り、中心から壁までの距離の 2 倍の最小・最大を返します。`tray` は軸に沿った上開きのトレーで、底中央、+X、−X、+Y、−Y の順に厚みを返します。有限箇所の計測なので、任意形状の最小肉厚や実機適合の保証はできません。
+5. 条件未達は `report.checks` の `actual`、`deviation`（実測から目標を引いた差）、`hint` と `outsideScope` で調べます。計測不能なら `actual: null` です。追加の検査は `expectations` に渡せます。自動修正は同じ依頼 ID と同じ出発点で、操作を変え、新しい候補 ID を使います。初回と修正 2 回を上限に、同じ操作で改善しない場合は早く止めます。
+6. 追加指示は新しい依頼 ID を発行し、画像で示した `ready` の候補を `parent: {id,hash}` として指定します。`previous` と `context` が前後の値、`differences` と `cumulativeDifferences` が直前と保存版からの差です。必須条件の変更時だけ `amendments` に `{index,quote,check}` を渡します。番号は 0 始まりで、明示的な撤回は `check: null` です。引用が依頼に含まれるかはサーバーが検査し、引用が変更の根拠になるかは AI が判断します。変更前後を利用者に提示してください。
+7. 画像と変更点、保った点、未確認の点を簡潔に伝えます。画像を読めないときは外観未確認と明記します。確認フォームはホスト側の承認が必要です。フォームがない場合は比較リンクを開いてもらいます。保存が競合したら最新の作品を読み直し、相対量を計算し直します。
+
+## CLI エージェントに渡す操作手順
 
 > 今開いているシーンを `bun run wb scene` で読み、版、選択、対象の位置と寸法、変更してよい範囲を把握する。「これ」はその時点で選択していた部品名に結び付ける。曖昧さが結果を大きく変える場合だけ確認する。
 >
@@ -57,7 +67,7 @@ bun run wb candidates
 bun run wb candidate 候補ID
 ```
 
-`running` は評価中、`ready` は比較可能、`invalid` は条件未達です。対象外変更があれば `outsideScope` を確認します。例の回転では、継続条件に台座との接触を加えるか、依頼に合う寸法・傾き・接触の検査を `--expect` に渡すと結果を確認できます。元の版と内容のハッシュが一致した候補だけを採用できます。古い候補は `wb rebase 候補ID --base 最新版` で別の候補として再評価できます。
+`running` は評価中、`ready` は比較可能、`invalid` は条件未達です。対象外変更があれば `outsideScope` を確認します。例の回転では、継続条件に台座との接触を加えるか、依頼に合う寸法・傾き・接触の検査を `--expect` に渡すと結果を確認できます。元の版と内容のハッシュが一致した候補だけを採用できます。親候補や依頼 ID のない従来の候補は `wb rebase 候補ID --base 最新版` で別の候補として再評価できます。
 
 ## 検査の読み方
 
@@ -77,7 +87,7 @@ bun run wb candidate 候補ID
 | 調査対象 | 今回の判断 |
 | --- | --- |
 | [上流のエージェント向け手順](https://github.com/wrong-nebula/sculta/blob/main/SKILL.md) | 最初は `spec` を読み、必要なトピックだけ追加する。新規造形は変数と名前付き部品をまとめて一度に評価し、`--scene` で全体を見る |
-| [上流の MCP と API](https://github.com/wrong-nebula/sculta/blob/main/docs/reference/apis.md) | `eval / inspect / tx / export` の考え方を参考にする。別の MCP セッションに状態を持たせるとブラウザと食い違うため、将来の MCP は共有 API に接続する |
+| [上流の MCP と API](https://github.com/wrong-nebula/sculta/blob/main/docs/reference/apis.md) | `eval / inspect / tx / export` の考え方を参考にした。[現行の MCP](../mcp/server.ts) はブラウザと同じ API に接続する。[改修計画と実装状況](ai-modeling-plan.md) |
 | [CAD-Assistant](https://arxiv.org/abs/2412.13810) と [AgenticCADedit](https://arxiv.org/abs/2609.29621) | 既存モデルでは、状態を保って対象を選び、小さい変更を実行し、結果を観察して必要な操作だけ戻す。P2 では選択を強調した画像も LLM に渡す |
 | [Parametric CAD Bench v3](https://arxiv.org/abs/2611.02659) | 実行可否、形状、指定寸法、編集可能性を個別に評価する。合格は生成モデル自身の返答に依存させない |
 

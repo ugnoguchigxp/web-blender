@@ -1,12 +1,21 @@
 import { desc, eq } from "drizzle-orm";
 import type {
 	AssistantRequest,
+	Brief,
+	ModelingRequest,
 	Proposal,
+	Review,
 } from "../../../shared/schemas/candidate";
-import type { Edit, Scene, Signal } from "../../../shared/schemas/scene";
+import {
+	type Edit,
+	proposalChange,
+	type Scene,
+	type Signal,
+} from "../../../shared/schemas/scene";
 import { type AppDatabaseClient, schema } from "../../db";
 import { type Assistant, suggestion } from "./assistant";
-import { candidateStore } from "./candidates";
+import { bindBrief, buildBrief, editingContext } from "./brief";
+import { Clarification, candidateStore, requestSignature } from "./candidates";
 import {
 	compareParts,
 	type Design,
@@ -18,13 +27,16 @@ import {
 	resolvePart,
 } from "./design";
 import { emptySource, modify, parameters, StudioError } from "./document";
-import { evaluate, requireChecks } from "./engine";
+import { evaluate, exportModel, requireChecks } from "./engine";
 import type { EngineProcesses } from "./engine-process";
 import { meshes } from "./mesh";
+import { projectLibrary, storeProject } from "./projects";
 
 const r = schema.revisions;
 const meta = {
 	revision: r.revision,
+	projectId: r.projectId,
+	projectTitle: r.projectTitle,
 	actor: r.actor,
 	label: r.label,
 	createdAt: r.createdAt,
@@ -38,6 +50,14 @@ const columns = {
 	design: r.design,
 };
 type Revision = Pick<typeof r.$inferSelect, keyof typeof columns>;
+type WorkingRow = Revision & {
+	draft?: {
+		project?: { id: number; title: string };
+		glb: Buffer;
+		png: Buffer;
+		previous?: ReturnType<typeof editingContext>;
+	};
+};
 type Evaluated = Awaited<ReturnType<typeof evaluate>>;
 
 function navigation(row: Revision) {
@@ -49,7 +69,44 @@ function navigation(row: Revision) {
 	);
 }
 
-function plan(row: Revision, change: Edit["change"], target?: Revision) {
+function plan(
+	row: WorkingRow,
+	change: Edit["change"],
+	target?: Revision,
+): {
+	design: Design & { recipe: NonNullable<Design["recipe"]> };
+	renames: Map<string, string>;
+	label?: string;
+	focus?: string;
+} {
+	if (change.type === "batch") {
+		let stage = row;
+		const renames = new Map<string, string>();
+		for (const [index, operation] of change.changes.entries()) {
+			if (operation.type === "replace" && index !== 0)
+				throw new StudioError("原稿の置換は最初の操作だけに指定できます");
+			const next = plan(stage, operation);
+			for (const [a, b] of next.renames) renames.set(a, b);
+			if (
+				operation.type === "add" &&
+				operation.name &&
+				!Object.hasOwn(next.design.partIds, operation.name)
+			)
+				next.design.partIds = {
+					...next.design.partIds,
+					...partIds(next.design.partIds, [operation.name], row.revision + 1),
+				};
+			stage = { ...stage, design: next.design };
+		}
+		return {
+			design: {
+				...stage.design,
+				recipe: stage.design.recipe ?? { source: stage.source, steps: [] },
+			},
+			renames,
+			label: `${change.changes.length} 件の操作`,
+		};
+	}
 	const starting = target ?? row;
 	const recipe = starting.design.recipe ?? {
 		source: starting.source,
@@ -58,7 +115,7 @@ function plan(row: Revision, change: Edit["change"], target?: Revision) {
 	const design: Design & { recipe: NonNullable<Design["recipe"]> } = {
 		...starting.design,
 		recipe: { ...recipe, steps: [...recipe.steps] },
-		navigation: { undo: row.revision, redo: [] },
+		navigation: row.draft ? navigation(row) : { undo: row.revision, redo: [] },
 	};
 	const part = (ref: string) => resolvePart(row.design.partIds, ref);
 	let renames = new Map<string, string>();
@@ -77,11 +134,23 @@ function plan(row: Revision, change: Edit["change"], target?: Revision) {
 					: { undo: row.revision, redo: navigation(row).redo.slice(1) };
 			label = change.type === "undo" ? "元に戻す" : "やり直す";
 			break;
+		case "openProject":
+			if (!target) throw new StudioError("作品が見つかりません", 404);
+			design.navigation = navigation(target);
+			label = "作品を開く";
+			break;
+		case "createProject":
 		case "new":
 			Object.assign(design, emptyDesign, {
-				recipe: { source: emptySource, steps: [] },
+				brief: undefined,
+				navigation: { undo: null, redo: [] },
+				selectedId: null,
+				recipe: {
+					source: change.type === "new" ? emptySource : change.source,
+					steps: [],
+				},
 			});
-			label = "空のシーンを作成";
+			label = change.type === "new" ? "空のシーンを作成" : change.title;
 			break;
 		case "restore":
 			label = `r${change.revision} を復元`;
@@ -118,6 +187,56 @@ function plan(row: Revision, change: Edit["change"], target?: Revision) {
 		case "add":
 			design.recipe.steps.push(change);
 			break;
+		case "updateStep": {
+			const before = recipe.steps[change.index];
+			const step = { ...change.step };
+			if (
+				step.type === "add" &&
+				before?.type === "add" &&
+				(step.name === undefined || step.name === before.name) &&
+				step.shape === before.shape
+			) {
+				step.name ??= before.name;
+				step.sizeMm ??= before.sizeMm;
+				step.atMm ??= before.atMm;
+				design.recipe.steps[change.index] = step;
+				label = "作成時の寸法と位置を更新";
+				break;
+			}
+			if (
+				!before ||
+				before.type !== step.type ||
+				!("part" in step) ||
+				!("part" in before) ||
+				["rename", "remove"].includes(step.type)
+			)
+				throw new StudioError("同じ種類の加工手順を指定してください");
+			// The engine replays the historical name, while an editor may refer to
+			// the part by its current name or stable ID after subsequent renames.
+			const samePart = (ref: string, original: string) => {
+				if (ref === original) return true;
+				let current = original;
+				for (const later of recipe.steps.slice(change.index + 1)) {
+					if (later.type === "rename" && later.part === current)
+						current = later.name;
+				}
+				return part(ref) === current;
+			};
+			if (!samePart(step.part, before.part))
+				throw new StudioError("加工する部品は変更できません");
+			step.part = before.part;
+			if (step.type === "rotate" && before.type === "rotate")
+				step.pivot ??= before.pivot;
+			if (step.type === "boolean" && before.type === "boolean") {
+				if (!samePart(step.tool, before.tool))
+					throw new StudioError("加工用の部品は変更できません");
+				step.tool = before.tool;
+				step.keepTool ??= before.keepTool;
+			}
+			design.recipe.steps[change.index] = step;
+			label = "加工手順を更新";
+			break;
+		}
 		case "reorder": {
 			const { from, to } = change;
 			const steps = design.recipe.steps;
@@ -173,6 +292,7 @@ export async function studio(
 	const identity = db.read.select().from(schema.identity).get();
 	if (!identity) throw new StudioError("シーン ID がありません", 503);
 	const { sceneId } = identity;
+	const library = projectLibrary(db);
 	const findHead = () =>
 		db.read.select(columns).from(r).orderBy(desc(r.revision)).limit(1).get();
 	function head() {
@@ -206,6 +326,7 @@ export async function studio(
 	const signal = (): Signal => {
 		const row = head();
 		return {
+			selectedId,
 			sceneId,
 			revision: row.revision,
 			selected: selectedId
@@ -213,6 +334,7 @@ export async function studio(
 				: null,
 			busy,
 			candidateVersion: candidates.version(),
+			libraryVersion: library.version(),
 		};
 	};
 	const notify = (error?: string) => {
@@ -243,6 +365,7 @@ export async function studio(
 		label: string,
 		design: Design,
 		evaluated: Evaluated,
+		project?: { id: number; title: string },
 	) {
 		const { source, sourceHash, engine, report, glb, png } = evaluated;
 		await db.write.execute((writer) =>
@@ -262,6 +385,7 @@ export async function studio(
 					tx.insert(r)
 						.values({
 							revision: base + 1,
+							...storeProject(tx, base + 1, project),
 							actor,
 							label,
 							design,
@@ -300,6 +424,7 @@ export async function studio(
 		return {
 			...row,
 			sceneId,
+			brief: design.brief,
 			partIds: design.partIds,
 			constraints: design.constraints,
 			pivots: design.pivots,
@@ -313,32 +438,80 @@ export async function studio(
 	function read(): Scene {
 		const current = head();
 		const { design } = current;
+		const project = library.current(current.projectId, current.report);
 		return {
 			...describeRevision(current),
+			project,
+			projectTitle: project.title,
 			selected: selectedId
 				? (nameFor(design.partIds, selectedId) ?? null)
 				: null,
 			history: db.read
 				.select(meta)
 				.from(r)
+				.where(eq(r.projectId, current.projectId))
 				.orderBy(desc(r.revision))
 				.limit(30)
 				.all(),
 		};
 	}
 
-	async function prepare(row: Revision, edit: Edit, signal?: AbortSignal) {
+	async function prepare(
+		row: WorkingRow,
+		edit: Edit,
+		candidate?: { signal: AbortSignal; brief?: Brief },
+	) {
+		const { signal, brief } = candidate ?? {};
 		const { change, expectations, scope } = edit;
 		const target =
-			change.type === "restore"
+			change.type === "restore" || change.type === "openProject"
 				? change.revision
 				: change.type === "undo"
 					? navigation(row).undo
 					: change.type === "redo"
 						? navigation(row).redo[0]
 						: undefined;
-		const next = plan(row, change, target ? revision(target) : undefined);
+		const prior = target ? revision(target) : undefined;
+		const fresh = change.type === "createProject" || change.type === "new";
+		const switching = change.type === "openProject";
+		if ((fresh || switching) && scope)
+			throw new StudioError("作品の切替に部品範囲は指定できません", 409);
+		if (switching) {
+			const project = library.get(change.projectId);
+			if (
+				!prior ||
+				prior.projectId !== project.id ||
+				project.latest !== prior.revision ||
+				prior.projectId === row.projectId
+			)
+				throw new StudioError("作品の最新版を選択してください", 409);
+		} else if (prior && prior.projectId !== row.projectId)
+			throw new StudioError("別の作品の版は復元できません", 409);
+		const owner = library.get(prior?.projectId ?? row.projectId);
+		const project = fresh
+			? {
+					id: row.revision + 1,
+					title:
+						change.type === "createProject"
+							? change.title
+							: `作品 ${row.revision + 1}`,
+				}
+			: (row.draft?.project ?? { id: owner.id, title: owner.title });
+		if (brief) {
+			if (
+				!proposalChange.safeParse(change).success ||
+				(brief.mode === "new") !== (change.type === "createProject")
+			)
+				throw new StudioError("依頼と操作の対象が一致しません", 409);
+			const first = change.type === "batch" ? change.changes[0] : change;
+			if (first?.type === "replace" && row.design.recipe?.steps.length)
+				throw new StudioError(
+					"加工手順が失われます。寸法か加工手順を変更するか、別作品にしてください",
+				);
+		}
+		const next = plan(row, change, prior);
 		const { design, renames } = next;
+		if (brief) design.brief = brief;
 		const allowed =
 			scope &&
 			new Set(
@@ -347,17 +520,54 @@ export async function studio(
 				),
 			);
 		const expected = mapChecks(
-			[...design.constraints, ...expectations],
+			[
+				...design.constraints,
+				...(design.brief?.requirements.map((r) => r.check) ?? []),
+				...expectations,
+			],
 			(ref) => {
-				const old = nameFor(row.design.partIds, ref);
+				const old =
+					fresh || switching ? undefined : nameFor(row.design.partIds, ref);
 				return nameFor(design.partIds, ref) ?? (old && renames.get(old)) ?? ref;
 			},
 		);
+		// Opening an existing project is a navigation operation. Preserve even
+		// one-time measurements and exports from the originally evaluated version.
+		if (switching && prior && !expectations.length) {
+			const glb = file(prior.revision, "glb");
+			const evaluated: Evaluated = {
+				source: prior.source,
+				sourceHash: prior.sourceHash,
+				engine: prior.engine,
+				report: prior.report,
+				glb,
+				png: file(prior.revision, "png"),
+				partMeshes: Object.keys(prior.report.parts).length
+					? meshes(glb)
+					: new Map(),
+				label: undefined,
+				focus: undefined,
+			};
+			return {
+				project,
+				design,
+				evaluated,
+				outsideScope: [],
+				label: next.label ?? "作品を開く",
+				focus: undefined,
+			};
+		}
 		const evaluated = await evaluate(design.recipe.source, expected, {
 			processes,
 			steps: design.recipe.steps,
 			enforceChecks: false,
-			allowEmpty: design.recipe.source === emptySource,
+			// The library can start a blank workspace and navigation can return to
+			// one. A modeling proposal must actually produce named geometry.
+			allowEmpty:
+				design.recipe.source === emptySource &&
+				(prior !== undefined ||
+					change.type === "new" ||
+					(!candidate && (fresh || change.type === "constraints"))),
 			signal,
 		});
 		const names = Object.keys(evaluated.report.parts);
@@ -369,6 +579,7 @@ export async function studio(
 				});
 		}
 		design.partIds = partIds(design.partIds, names, row.revision + 1);
+		if (design.brief) design.brief = bindBrief(design.brief, design.partIds);
 		design.pivots = Object.fromEntries(
 			Object.values(design.partIds).flatMap((id) => {
 				const pivot = design.pivots[id];
@@ -377,12 +588,13 @@ export async function studio(
 		);
 		design.differences = compareParts(
 			{
-				ids: row.design.partIds,
-				parts: row.report.parts,
+				ids: fresh || switching ? {} : row.design.partIds,
+				parts: fresh || switching ? {} : row.report.parts,
 				pivots: row.design.pivots,
-				meshes: Object.keys(row.report.parts).length
-					? meshes(file(row.revision, "glb"))
-					: new Map(),
+				meshes:
+					!fresh && !switching && Object.keys(row.report.parts).length
+						? meshes(row.draft?.glb ?? file(row.revision, "glb"))
+						: new Map(),
 			},
 			{
 				ids: design.partIds,
@@ -395,6 +607,7 @@ export async function studio(
 			? design.differences.filter((diff) => !allowed.has(diff.id))
 			: [];
 		return {
+			project,
 			design,
 			evaluated,
 			outsideScope,
@@ -402,18 +615,119 @@ export async function studio(
 			focus: next.focus ?? (next.label ? undefined : evaluated.focus),
 		};
 	}
+	const requests = schema.modelingRequests;
+	function prepared(id: string) {
+		const fixed = db.read
+			.select()
+			.from(requests)
+			.where(eq(requests.id, id))
+			.get();
+		if (!fixed) throw new StudioError("依頼が見つかりません", 404);
+		return fixed;
+	}
+	function working(base: number, parent?: Brief["parent"]): WorkingRow {
+		const row = revision(base);
+		if (!parent) return row;
+		const { payload, glb, png } = candidates.snapshot(parent, base);
+		const { source, sourceHash, report, design, project, previous } = payload;
+		return {
+			...row,
+			source,
+			sourceHash,
+			report,
+			design,
+			draft: { project, previous, glb, png },
+		};
+	}
+	async function prepareRequest(input: ModelingRequest) {
+		return db.write.execute((writer) =>
+			writer.transaction(
+				(tx) => {
+					const existing = tx
+						.select()
+						.from(requests)
+						.where(eq(requests.id, input.id))
+						.get();
+					if (existing) {
+						if (requestSignature(existing.input) !== requestSignature(input))
+							throw new StudioError("依頼 ID が使用済みです", 409);
+						return existing.brief;
+					}
+					current(input.baseRevision);
+					const row = working(input.baseRevision, input.parent);
+					const target = row.draft?.project?.id ?? row.projectId;
+					if (input.projectId !== undefined && input.projectId !== target)
+						throw new StudioError("別の作品が開かれています", 409);
+					const brief = buildBrief(input, row.design);
+					tx.insert(requests).values({ id: input.id, input, brief }).run();
+					return brief;
+				},
+				{ behavior: "immediate" },
+			),
+		);
+	}
 	const candidates = candidateStore(db, {
 		async prepare(request, signal) {
-			const row = revision(request.baseRevision);
-			const result =
+			const fixed =
+				"requestId" in request && request.requestId
+					? prepared(request.requestId)
+					: undefined;
+			const row = working(
+				request.baseRevision,
+				"prompt" in request ? request.parent : fixed?.brief.parent,
+			);
+			const result: Awaited<ReturnType<typeof prepare>> & {
+				attempts?: number;
+				review?: Review;
+				change?: Edit["change"];
+			} =
 				"prompt" in request
 					? await prepareAssistant(row, request, signal)
-					: await prepare(row, request, signal);
+					: await prepare(row, request, { signal, brief: fixed?.brief });
 			const { design, evaluated, outsideScope, label } = result;
 			const { source, sourceHash, engine, report, glb, png } = evaluated;
+			let cumulativeDifferences = design.differences;
+			const isNew = result.project.id === row.revision + 1;
+			if (row.draft) {
+				const original = revision(row.revision);
+				cumulativeDifferences = compareParts(
+					{
+						ids: isNew ? {} : original.design.partIds,
+						parts: isNew ? {} : original.report.parts,
+						pivots: original.design.pivots,
+						meshes:
+							isNew || !Object.keys(original.report.parts).length
+								? new Map()
+								: meshes(file(original.revision, "glb")),
+					},
+					{
+						ids: design.partIds,
+						parts: report.parts,
+						meshes: evaluated.partMeshes,
+						pivots: design.pivots,
+					},
+				);
+			}
 			return {
 				label,
-				payload: { source, sourceHash, engine, report, design, outsideScope },
+				payload: {
+					project: result.project,
+					previous:
+						!isNew || row.draft
+							? editingContext(row.design, row.source)
+							: undefined,
+					cumulativeDifferences,
+					attempts: fixed?.attempts ?? result.attempts,
+					review: result.review,
+					change: result.change,
+					glbHash: new Bun.CryptoHasher("sha256").update(glb).digest("hex"),
+					source,
+					sourceHash,
+					engine,
+					report,
+					design,
+					outsideScope,
+				},
 				glb,
 				png,
 			};
@@ -426,80 +740,174 @@ export async function studio(
 	});
 
 	async function prepareAssistant(
-		row: Revision,
+		row: WorkingRow,
 		request: AssistantRequest,
 		signal: AbortSignal,
 	) {
 		if (!assistant) throw new StudioError("LLM が設定されていません", 503);
+		const png = (buffer: Buffer) =>
+			`data:image/png;base64,${buffer.toString("base64")}`;
+		const scene = request.newProject
+			? { revision: row.revision, source: emptySource, partIds: {} }
+			: {
+					revision: row.revision,
+					source: row.source,
+					recipeSource: row.design.recipe?.source,
+					...editingContext(row.design, row.source),
+					partNumbers: Object.keys(row.design.partIds).map((name, i) => ({
+						number: i + 1,
+						name,
+					})),
+					constraints: row.design.constraints,
+					previous: row.draft?.previous,
+					priorBrief: row.design.brief,
+					parts: row.report.parts,
+					contacts: row.report.contacts,
+					sections: row.report.sections,
+				};
+		// A draft has its own frozen view. Never send a different open work as context.
+		const image = row.draft
+			? png(row.draft.png)
+			: request.newProject
+				? undefined
+				: request.image;
+		const frozen = {
+			...request,
+			image,
+			view: request.newProject || row.draft ? undefined : request.view,
+		};
+		const plan = await assistant.plan?.({ request: frozen, scene }, signal);
+		if (plan?.question) throw new Clarification(plan.question);
+		const scope =
+			request.selectedOnly && request.selectedId
+				? [request.selectedId]
+				: plan?.scope;
+		const brief =
+			plan || request.newProject || request.parent
+				? buildBrief(
+						{
+							id: request.id,
+							baseRevision: row.revision,
+							prompt: request.prompt,
+							mode: request.newProject ? "new" : "edit",
+							parent: request.parent,
+							view: frozen.view,
+							requirements: plan?.requirements ?? [],
+							amendments: plan?.amendments ?? [],
+							assumptions: plan?.assumptions ?? [],
+							roles: plan?.roles ?? {},
+							scope,
+						},
+						row.design,
+					)
+				: undefined;
 		let feedback: unknown;
-		for (let attempt = 0; attempt < 3; attempt++) {
+		let lastImage = image;
+		let lastInvalid:
+			| (Awaited<ReturnType<typeof prepare>> & {
+					attempts: number;
+					review?: Review;
+					change: Edit["change"];
+			  })
+			| undefined;
+		const attempted = new Set<string>();
+		for (let attempt = 1; attempt <= 3; attempt++) {
 			signal.throwIfAborted();
+			let change: Edit["change"] | undefined;
+			let repeated = false;
 			try {
 				const suggested = suggestion.parse(
 					await assistant.suggest(
 						{
-							request,
-							scene: {
-								revision: row.revision,
-								source: row.source,
-								partIds: row.design.partIds,
-								constraints: row.design.constraints,
-								pivots: row.design.pivots,
-								params: parameters(row.design.recipe?.source ?? row.source),
-								parts: row.report.parts,
-								contacts: row.report.contacts,
-								sections: row.report.sections,
-							},
+							request: frozen,
+							scene: { ...scene, brief },
 							feedback,
+							image: lastImage,
 						},
 						signal,
 					),
 				);
-				const { change, expectations } = suggested;
+				change = suggested.change;
 				if (
-					["constraints", "restore", "new", "undo", "redo"].includes(
-						change.type,
-					)
+					!proposalChange.safeParse(change).success ||
+					(change.type === "createProject") !== !!request.newProject
 				)
-					throw new StudioError("制約の更新と履歴の復元は利用者が行います");
+					throw new StudioError("依頼された作品だけを変更してください");
+				const signature = requestSignature(change);
+				repeated = attempted.has(signature);
+				if (repeated && lastInvalid)
+					return { ...lastInvalid, attempts: attempt };
+				if (repeated)
+					throw new StudioError(
+						"同じ変更では改善できません。前の案と条件を確認してください",
+					);
+				attempted.add(signature);
 				const next = await prepare(
 					row,
 					{
 						baseRevision: row.revision,
 						actor: "web",
 						change,
-						expectations,
-						scope:
-							request.selectedOnly && request.selectedId
-								? [request.selectedId]
-								: undefined,
+						expectations: suggested.expectations,
+						scope: brief?.scope ?? scope,
 					},
-					signal,
+					{ signal, brief },
 				);
-				const failed = next.evaluated.report.checks.filter(
-					(check) => !check.passed,
-				);
-				if ((!failed.length && !next.outsideScope.length) || attempt === 2)
-					return next;
-				feedback = { failed, outsideScope: next.outsideScope };
+				const { report } = next.evaluated;
+				lastImage = png(next.evaluated.png);
+				const failed = report.checks.filter((c) => !c.passed);
+				const measurable = !failed.length && !next.outsideScope.length;
+				const review = measurable
+					? await assistant.review?.(
+							{
+								request: frozen,
+								scene: {
+									brief,
+									change,
+									differences: next.design.differences,
+									report,
+								},
+								image: lastImage,
+							},
+							signal,
+						)
+					: undefined;
+				if ((measurable && review?.passed !== false) || attempt === 3)
+					return { ...next, attempts: attempt, review, change };
+				lastInvalid = { ...next, attempts: attempt, review, change };
+				feedback = {
+					change,
+					failed,
+					outsideScope: next.outsideScope,
+					review,
+					contacts: report.contacts,
+				};
 			} catch (e) {
 				if (
 					signal.aborted ||
-					attempt === 2 ||
-					(e instanceof StudioError && e.status === 503)
+					attempt === 3 ||
+					(e instanceof StudioError && e.status === 503) ||
+					repeated
 				)
 					throw e;
 				feedback = {
+					change,
 					error: e instanceof Error ? e.message : "入力を評価できません",
 				};
 			}
 		}
 		throw new StudioError("有効な候補を作成できません");
 	}
-
 	function ask(request: AssistantRequest) {
 		if (!assistant) throw new StudioError("LLM が設定されていません", 503);
-		const base = revision(request.baseRevision);
+		const receipt = candidates.replay(request);
+		if (receipt) return Promise.resolve(receipt);
+		const base = working(request.baseRevision, request.parent);
+		if (
+			request.newProject &&
+			(request.selectedId || request.selectedOnly || request.parent)
+		)
+			throw new StudioError("新規作品と編集元は同時に指定できません", 409);
 		const selected =
 			request.selectedId &&
 			base.design.partIds[resolvePart(base.design.partIds, request.selectedId)];
@@ -508,11 +916,33 @@ export async function studio(
 		return candidates.start(
 			{ ...request, selectedId: selected || null },
 			selected || null,
+			request,
 		);
 	}
 
 	function propose(request: Proposal, basedOn = selectedId) {
-		const base = revision(request.baseRevision);
+		const receipt = candidates.replay(request);
+		if (receipt) return Promise.resolve(receipt);
+		const brief = request.requestId
+			? prepared(request.requestId).brief
+			: undefined;
+		if (brief) {
+			if (
+				brief.baseRevision !== request.baseRevision ||
+				(brief.mode === "new") !== (request.change.type === "createProject") ||
+				!proposalChange.safeParse(request.change).success
+			)
+				throw new StudioError("依頼と操作の対象が一致しません", 409);
+			if (brief.parent) basedOn = null;
+		}
+		const base = working(request.baseRevision, brief?.parent);
+		const fresh =
+			request.change.type === "createProject" ||
+			request.change.type === "new" ||
+			request.change.type === "openProject";
+		if (fresh && (request.selectedId || request.scope))
+			throw new StudioError("作品と部品は同時に指定できません", 409);
+		if (fresh) basedOn = null;
 		if (request.selectedId !== undefined) {
 			if (
 				request.selectedId !== null &&
@@ -525,7 +955,14 @@ export async function studio(
 			const resolved = nameFor(base.design.partIds, name);
 			return resolved ? (base.design.partIds[resolved] ?? name) : name;
 		};
-		const scope = request.scope?.map(ref);
+		const declared = request.scope?.map(ref);
+		if (
+			brief?.scope &&
+			(declared?.some((id) => !brief.scope?.includes(id)) ||
+				(request.selectedId && !brief.scope.includes(request.selectedId)))
+		)
+			throw new StudioError("依頼の変更範囲を広げることはできません", 409);
+		const scope = declared ?? brief?.scope;
 		if (
 			request.selectedId &&
 			scope &&
@@ -543,28 +980,57 @@ export async function studio(
 				change:
 					"part" in change ? { ...change, part: ref(change.part) } : change,
 				scope: request.selectedId ? [request.selectedId] : scope,
-				expectations: mapChecks(request.expectations, ref),
+				expectations: fresh
+					? request.expectations
+					: mapChecks(request.expectations, ref),
 			},
 			basedOn,
+			request,
 		);
 	}
 
 	return {
 		sceneId,
+		library,
+		listCandidates: () =>
+			candidates.list(library.candidateFilter(head().projectId)),
+		async manage(input: Parameters<typeof library.manage>[0]) {
+			const result = await library.manage(input, !!busy);
+			notify();
+			return result;
+		},
 		read,
 		saved(number: number) {
 			const row = revision(number);
 			const glbHash = new Bun.CryptoHasher("sha256")
 				.update(file(number, "glb"))
 				.digest("hex");
-			return { ...describeRevision(row), glbHash };
+			return {
+				...describeRevision(row),
+				recipeSource: row.design.recipe?.source,
+				glbHash,
+			};
 		},
 		candidates,
 		assistantModel: assistant?.model ?? null,
+		prepareRequest,
 		ask,
 		propose,
 		rebase(id: string, newId: string, baseRevision: number) {
 			const previous = candidates.request(id);
+			if (
+				("requestId" in previous.request && previous.request.requestId) ||
+				("parent" in previous.request && previous.request.parent)
+			)
+				throw new StudioError(
+					"最新の作品を確認し、変更量を再計算して依頼してください",
+					409,
+				);
+			if (
+				revision(previous.request.baseRevision).projectId !==
+				revision(baseRevision).projectId
+			)
+				throw new StudioError("別作品の候補です", 409);
 			if (!["ready", "failed", "invalid"].includes(previous.status))
 				throw new StudioError("この候補は再評価できません", 409, { id });
 			return "prompt" in previous.request
@@ -603,6 +1069,13 @@ export async function studio(
 			selectionVersion++;
 			return notify();
 		},
+		exportModel(
+			number: number,
+			format: Parameters<typeof exportModel>[1],
+			signal?: AbortSignal,
+		) {
+			return exportModel(revision(number).source, format, processes, signal);
+		},
 		file,
 		async edit(edit: Edit) {
 			const row = current(edit.baseRevision);
@@ -612,10 +1085,8 @@ export async function studio(
 			let error: string | undefined;
 			try {
 				notify();
-				const { design, evaluated, outsideScope, label, focus } = await prepare(
-					row,
-					edit,
-				);
+				const { project, design, evaluated, outsideScope, label, focus } =
+					await prepare(row, edit);
 				if (outsideScope.length)
 					throw new StudioError("指定範囲の外にも変更があります", 422, {
 						outsideScope,
@@ -627,14 +1098,23 @@ export async function studio(
 						? design.partIds[focus]
 						: undefined;
 				const previous =
-					before === selectionVersion
-						? (resolvedFocus ?? selectedId)
-						: selectedId;
+					edit.change.type === "openProject"
+						? (design.selectedId ?? null)
+						: before === selectionVersion
+							? (resolvedFocus ?? selectedId)
+							: selectedId;
 				design.selectedId =
 					previous === null || Object.values(design.partIds).includes(previous)
 						? previous
 						: (Object.values(design.partIds)[0] ?? null);
-				await commit(row.revision, edit.actor, label, design, evaluated);
+				await commit(
+					row.revision,
+					edit.actor,
+					label,
+					design,
+					evaluated,
+					project,
+				);
 				selectedId =
 					selectionVersion === before ? design.selectedId : selectedId;
 				if (selectedId && !nameFor(design.partIds, selectedId))

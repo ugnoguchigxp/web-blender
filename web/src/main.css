@@ -224,7 +224,16 @@ h2 svg {
 	gap: 6px;
 	padding: 8px 2px;
 }
+.treePart {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+}
+.treePart > button:where(:last-child) {
+	padding: 6px;
+}
 .treeItem {
+	min-width: 0;
 	width: 100%;
 	justify-content: flex-start;
 	text-align: left;
@@ -714,6 +723,21 @@ textarea {
 		padding: 0 10px;
 	}
 }
+@media (max-width: 500px) {
+	header .brand,
+	header .tag {
+		display: none;
+	}
+	header {
+		gap: 4px;
+		padding: 0 6px;
+	}
+	header button.projectTitle {
+		min-width: 0;
+		flex: 1;
+		max-width: none;
+	}
+}
 @media (max-width: 690px) {
 	.sceneTitle,
 	header .sep,
@@ -909,4 +933,24 @@ textarea {
 	display: block;
 	margin-top: 6px;
 	color: #ffcd7d;
+}
+.draftCompare {
+	margin: 0;
+}
+.draftCompare figcaption {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	text-align: center;
+	padding: 6px;
+}
+.candidateDetail .draftCompare img {
+	background: #f1f4fa;
+}
+.candidateDetail .draftNotes {
+	color: #bac9dd;
+	line-height: 1.6;
+	overflow-wrap: anywhere;
+}
+.candidateDetail a {
+	color: var(--accent, #87c7ff);
 }

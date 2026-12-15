@@ -6,9 +6,10 @@ import {
 	adoption,
 	assistantRequest,
 	candidateId,
+	modelingRequest,
 	proposal,
 } from "../../shared/schemas/candidate";
-import { edit, select } from "../../shared/schemas/scene";
+import { edit, manageProject, select } from "../../shared/schemas/scene";
 import { StudioError } from "../modules/scene/document";
 import { inputLimit } from "../modules/scene/io";
 import type { Studio } from "../modules/scene/service";
@@ -61,7 +62,24 @@ export function routes(scene: Studio) {
 	app.post("/edit", async (c) =>
 		c.json(await scene.edit(edit.parse(await readJson(c)))),
 	);
-	app.get("/candidates", (c) => c.json(scene.candidates.list()));
+	app.get("/projects", (c) => c.json(scene.library.list()));
+	app.get("/projects/:id/versions", (c) =>
+		c.json(
+			scene.library.history(
+				z.coerce.number().int().positive().parse(c.req.param("id")),
+				z.coerce
+					.number()
+					.int()
+					.positive()
+					.optional()
+					.parse(c.req.query("before")),
+			),
+		),
+	);
+	app.post("/projects/manage", async (c) =>
+		c.json(await scene.manage(manageProject.parse(await readJson(c)))),
+	);
+	app.get("/candidates", (c) => c.json(scene.listCandidates()));
 	app.get("/assistant", (c) => c.json({ model: scene.assistantModel }));
 	app.post("/assistant", async (c) =>
 		c.json(
@@ -72,11 +90,21 @@ export function routes(scene: Studio) {
 			202,
 		),
 	);
+	app.post("/requests", async (c) =>
+		c.json(
+			await scene.prepareRequest(modelingRequest.parse(await readJson(c))),
+		),
+	);
 	app.post("/candidates", async (c) =>
 		c.json(await scene.propose(proposal.parse(await readJson(c))), 202),
 	);
 	app.get("/candidates/:id", (c) =>
-		c.json(scene.candidates.get(candidateId.parse(c.req.param("id")))),
+		c.json(
+			scene.candidates.get(
+				candidateId.parse(c.req.param("id")),
+				c.req.query("source") === "true",
+			),
+		),
 	);
 	app.post("/candidates/:id/adopt", async (c) => {
 		const { hash } = adoption.parse(await readJson(c));
@@ -133,18 +161,31 @@ export function routes(scene: Studio) {
 			),
 		),
 	);
-	app.get("/revisions/:revision/:format", (c) => {
-		const format = z.enum(["glb", "png"]).parse(c.req.param("format"));
+	app.get("/revisions/:revision/:format", async (c) => {
+		const format = z
+			.enum(["glb", "png", "obj", "step", "stl", "3mf"])
+			.parse(c.req.param("format"));
 		const revision = z.coerce
 			.number()
 			.int()
 			.positive()
 			.parse(c.req.param("revision"));
-		const bytes = scene.file(revision, format);
+		const bytes =
+			format === "glb" || format === "png"
+				? scene.file(revision, format)
+				: await scene.exportModel(revision, format, c.req.raw.signal);
 		return new Response(new Uint8Array(bytes), {
 			headers: {
-				"content-type": format === "glb" ? "model/gltf-binary" : "image/png",
-				"content-disposition": `inline; filename="scene-r${revision}.${format}"`,
+				"content-type": {
+					glb: "model/gltf-binary",
+					png: "image/png",
+					obj: "model/obj",
+					stl: "model/stl",
+					step: "model/step",
+					"3mf": "model/3mf",
+				}[format],
+				"cache-control": "no-store",
+				"content-disposition": `${format === "glb" || format === "png" ? "inline" : "attachment"}; filename="scene-r${revision}.${format}"`,
 			},
 		});
 	});

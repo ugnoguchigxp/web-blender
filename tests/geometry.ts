@@ -1,27 +1,6 @@
-import { Raycaster, Vector3 } from "three";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
-import type { Vec } from "../shared/schemas/scene";
+import type { GlbProbe } from "../api/modules/scene/probe";
 
-// Sculta GLBs use Y-up metres. The editor uses Z-up millimetres.
-export async function glbProbe(glb: Buffer) {
-	const { scene } = await new GLTFLoader().parseAsync(
-		Uint8Array.from(glb).buffer,
-		"",
-	);
-	scene.updateMatrixWorld(true);
-	const ray = new Raycaster();
-	return ([x, y, z]: Vec, [dx, dy, dz]: Vec) => {
-		ray.set(
-			new Vector3(x, z, -y).multiplyScalar(0.001),
-			new Vector3(dx, dz, -dy).normalize(),
-		);
-		const first = ray.intersectObject(scene, true)[0];
-		return first ? first.distance * 1000 : undefined;
-	};
-}
-
-export type GlbProbe = Awaited<ReturnType<typeof glbProbe>>;
-
+export { type GlbProbe, glbProbe } from "../api/modules/scene/probe";
 export function throughHole(
 	probe: GlbProbe,
 	x: number,

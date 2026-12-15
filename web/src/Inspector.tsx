@@ -83,6 +83,14 @@ export function Inspector({
 		if (name !== confirm) setConfirm(null);
 	}, [confirm, name]);
 	const { warnings, contacts, findings, isolated } = scene.report;
+	const all = Object.values(scene.report.parts);
+	const size = ([0, 1, 2] as const).map((i) =>
+		round(
+			Math.max(...all.map((p) => p.bbox_max[i])) -
+				Math.min(...all.map((p) => p.bbox_min[i])),
+		),
+	);
+	const watertight = all.every((p) => p.watertight);
 	const issues = [
 		...warnings,
 		...findings.map((f) => f.message),
@@ -290,12 +298,48 @@ export function Inspector({
 				形状検査
 			</h2>
 			<section className="report">
-				<p className="good">
-					<Check size={14} />
-					{Object.keys(scene.report.parts).length
-						? "全パーツが水密"
-						: "部品を追加してください"}
-				</p>
+				{all.length ? (
+					<>
+						<p className={watertight ? "good" : "warn"}>
+							{watertight ? <Check size={14} /> : <CircleAlert size={14} />}
+							{watertight ? "全パーツが水密" : "水密でない部品があります"}
+						</p>
+						<p>
+							外形 <span>{size.join(" × ")} mm</span>
+						</p>
+						<p>
+							総体積{" "}
+							<span>{round(all.reduce((v, p) => v + p.volume, 0))} mm³</span>
+						</p>
+						{part && (
+							<details>
+								<summary>{name} の実測</summary>
+								<p>
+									体積<span>{round(part.volume)} mm³</span>
+								</p>
+								<p>
+									表面積
+									<span>
+										{part.surface_area === undefined
+											? "未取得"
+											: `${round(part.surface_area)} mm²`}
+									</span>
+								</p>
+								<p>
+									三角形<span>{part.tris}</span>
+								</p>
+								<p>
+									最小<span>{part.bbox_min.map(round).join(" / ")} mm</span>
+								</p>
+								<p>
+									最大<span>{part.bbox_max.map(round).join(" / ")} mm</span>
+								</p>
+							</details>
+						)}
+					</>
+				) : (
+					<p>部品を追加してください</p>
+				)}
 				{contacts.map((c) => {
 					const a = scene.partIds[c.a],
 						b = scene.partIds[c.b];
