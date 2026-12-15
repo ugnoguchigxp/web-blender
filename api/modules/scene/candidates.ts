@@ -4,14 +4,19 @@ import type {
 	CandidateRequest,
 	CandidateState,
 } from "../../../shared/schemas/candidate";
+import { zeroUnavailable } from "../../../shared/schemas/print";
 import { proposalChange } from "../../../shared/schemas/scene";
 import type { AppDatabaseClient } from "../../db";
 import {
 	candidateEvents,
 	candidates,
+	printRuns,
 	modelingRequests as requests,
 	revisions,
 } from "../../db/schema";
+import { sha } from "../print/formats";
+import { completed } from "../print/runs";
+import { candidateWork, recordActivity, type Track } from "./activity";
 import { editingContext } from "./brief";
 import type { CandidatePayload } from "./candidate-data";
 import { namesById } from "./design";
@@ -20,6 +25,29 @@ import { glbProbe, measureInterior } from "./probe";
 import { storeProject } from "./projects";
 
 export class Clarification extends StudioError {}
+
+function printFailure(
+	{ design, report, source, sourceHash }: CandidatePayload,
+	glb: Buffer,
+) {
+	const settings = design.brief?.print;
+	const print = report.print;
+	if (!print) return settings ? "印刷条件を検査できませんでした" : undefined;
+	if (
+		!settings ||
+		print.sourceHash !== sourceHash ||
+		sha(source) !== sourceHash ||
+		print.glbHash !== sha(glb)
+	)
+		return "印刷検査と原稿が一致しません";
+	const { basis: _, ...options } = settings;
+	if (requestSignature(options) !== requestSignature(print.options))
+		return "印刷条件が変更されています";
+	return (
+		print.blockers[0] ??
+		(settings.objective === "requireZero" ? zeroUnavailable : undefined)
+	);
+}
 
 // Reconnecting clients may serialize records in a different key order. Array
 // order (especially batch steps and vector coordinates) remains significant.
@@ -113,11 +141,13 @@ export function candidateStore(
 		prepare: (
 			request: CandidateRequest,
 			signal: AbortSignal,
+			track: Track,
 		) => Promise<PreparedCandidate>;
 		notify: () => void;
 		adopted: () => void;
 	},
 ) {
+	const previews = new Map<string, { attempt: number; png: Buffer }>();
 	const jobs = new Map<
 		string,
 		{ controller: AbortController; task: Promise<void> }
@@ -125,8 +155,34 @@ export function candidateStore(
 	type Transaction = Parameters<
 		Parameters<AppDatabaseClient["write"]["execute"]>[0]
 	>[0];
-	const record = (tx: Pick<Transaction, "insert">, id: string) =>
+	const record = (tx: Transaction, id: string) => {
 		tx.insert(candidateEvents).values({ candidateId: id }).run();
+		const row = tx
+			.select({
+				request: candidates.request,
+				status: candidates.status,
+				attempt: candidates.attempt,
+				adopted: candidates.adoptedRevision,
+				question: candidates.question,
+			})
+			.from(candidates)
+			.where(eq(candidates.id, id))
+			.get();
+		if (!row) throw missing(id);
+		const phase =
+			row.status === "running"
+				? "received"
+				: row.status === "adopted"
+					? "saved"
+					: row.question
+						? "question"
+						: row.status;
+		recordActivity(tx, candidateWork(row.request), {
+			phase,
+			attempt: row.attempt ?? undefined,
+			revision: row.adopted ?? undefined,
+		});
+	};
 	const find = () => db.read.select(summaries).from(candidates);
 	function snapshot(parent: { id: string; hash: string }, base: number) {
 		const row = db.read
@@ -215,17 +271,44 @@ export function candidateStore(
 		let question: string | undefined;
 		let prepared: PreparedCandidate | undefined;
 		try {
-			prepared = await hooks.prepare(request, signal);
+			const work = candidateWork(request);
+			const track: Track = async (step, png) => {
+				signal.throwIfAborted();
+				const recorded = await db.write.execute((writer) =>
+					writer.transaction(
+						(tx) => {
+							const row = tx
+								.select({ status: candidates.status })
+								.from(candidates)
+								.where(eq(candidates.id, id))
+								.get();
+							if (row?.status !== "running" || signal.aborted) return false;
+							recordActivity(tx, work, step);
+							return true;
+						},
+						{ behavior: "immediate" },
+					),
+				);
+				if (!recorded) throw new StudioError("候補の処理は終了しました", 409);
+				signal.throwIfAborted();
+				if (png && step.attempt)
+					previews.set(id, { attempt: step.attempt, png });
+				hooks.notify();
+			};
+			prepared = await hooks.prepare(request, signal, track);
 			signal.throwIfAborted();
+			const blocked = printFailure(prepared.payload, prepared.glb);
 			status =
+				blocked ||
 				prepared.payload.review?.passed === false ||
 				prepared.payload.outsideScope.length ||
 				prepared.payload.report.checks.some((r) => !r.passed)
 					? "invalid"
 					: "ready";
 			if (status === "invalid")
-				error =
-					prepared.payload.review?.passed === false
+				error = blocked
+					? blocked
+					: prepared.payload.review?.passed === false
 						? prepared.payload.review.summary
 						: prepared.payload.outsideScope.length
 							? "変更を許可していない部品が変わりました"
@@ -387,7 +470,10 @@ export function candidateStore(
 			const controller = new AbortController();
 			const task = evaluate(request, controller.signal)
 				.catch((e) => console.error(e))
-				.finally(() => jobs.delete(request.id));
+				.finally(() => {
+					previews.delete(request.id);
+					jobs.delete(request.id);
+				});
 			jobs.set(request.id, { controller, task });
 			hooks.notify();
 		}
@@ -398,6 +484,16 @@ export function candidateStore(
 		snapshot,
 		get,
 		start,
+		active: () =>
+			Array.from(jobs).flatMap(([id, job]) =>
+				job.controller.signal.aborted ? [] : [id],
+			),
+		preview(id: string, attempt: number) {
+			const current = previews.get(id);
+			if (!current || current.attempt !== attempt || !jobs.has(id))
+				throw missing(id);
+			return current.png;
+		},
 		list: (filter?: SQL) =>
 			find()
 				.where(filter)
@@ -470,6 +566,7 @@ export function candidateStore(
 				),
 			);
 			jobs.get(id)?.controller.abort();
+			previews.delete(id);
 			hooks.notify();
 			return get(id);
 		},
@@ -522,6 +619,7 @@ export function candidateStore(
 							!payload ||
 							!glb ||
 							!png ||
+							printFailure(payload, glb) ||
 							payload.outsideScope.length ||
 							payload.report.checks.some((c) => !c.passed) ||
 							payload.review?.passed === false
@@ -565,6 +663,16 @@ export function candidateStore(
 								},
 							})
 							.run();
+						if (report.print)
+							tx.insert(printRuns)
+								.values({
+									id: report.print.runId,
+									revision,
+									signature: hash,
+									createdAt: Date.now(),
+									...completed(report.print),
+								})
+								.run();
 						tx.update(candidates)
 							.set({ status: "adopted", adoptedRevision: revision })
 							.where(eq(candidates.id, id))

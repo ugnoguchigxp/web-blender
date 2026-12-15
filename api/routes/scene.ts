@@ -2,6 +2,7 @@ import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
+import { progressReport } from "../../shared/schemas/activity";
 import {
 	adoption,
 	assistantRequest,
@@ -9,7 +10,14 @@ import {
 	modelingRequest,
 	proposal,
 } from "../../shared/schemas/candidate";
+import {
+	printHash,
+	printProfile,
+	selectPrint,
+	startPrint,
+} from "../../shared/schemas/print";
 import { edit, manageProject, select } from "../../shared/schemas/scene";
+import { assetId, textureLimit } from "../../shared/schemas/texture";
 import { StudioError } from "../modules/scene/document";
 import { inputLimit } from "../modules/scene/io";
 import type { Studio } from "../modules/scene/service";
@@ -35,12 +43,6 @@ export function routes(scene: Studio) {
 		console.error(e.message);
 		return c.json({ error: "内部エラー" }, 500);
 	});
-	app.use(
-		bodyLimit({
-			maxSize: inputLimit,
-			onError: (c) => c.json({ error: "入力が大きすぎます" }, 413),
-		}),
-	);
 	app.use(async (c, next) => {
 		// All reads and writes made by a connected client after discovery pin the database.
 		const target = c.req.query("sceneId");
@@ -54,7 +56,101 @@ export function routes(scene: Studio) {
 			return c.json({ error: "application/json required" }, 415);
 		await next();
 	});
+	const limit = (maxSize: number) =>
+		bodyLimit({
+			maxSize,
+			onError: (c) => c.json({ error: "入力が大きすぎます" }, 413),
+		});
+	app.put("/textures/:kind", limit(textureLimit), async (c) => {
+		if (!c.req.query("sceneId"))
+			throw new StudioError("sceneId が必要です", 400);
+		const kind = z.enum(["png", "uv"]).parse(c.req.param("kind"));
+		const mime = kind === "png" ? "image/png" : "application/octet-stream";
+		if (c.req.header("content-type") !== mime)
+			return c.json({ error: "素材の形式が不正です" }, 415);
+		return c.json(
+			await scene.assets.put(kind, Buffer.from(await c.req.arrayBuffer())),
+		);
+	});
+	app.use(limit(inputLimit));
+	app.get("/textures/:hash", (c) => {
+		if (!c.req.query("sceneId"))
+			throw new StudioError("sceneId が必要です", 400);
+		const bytes = scene.assets.get(assetId.parse(c.req.param("hash")), "png");
+		return new Response(new Uint8Array(bytes), {
+			headers: { "content-type": "image/png" },
+		});
+	});
 	app.get("/scene", (c) => c.json(scene.read()));
+	const pinPrint = (c: Context) => {
+		if (!c.req.query("sceneId"))
+			throw new StudioError("印刷検査には sceneId が必要です", 400);
+	};
+	app.get("/print-profiles", (c) => {
+		pinPrint(c);
+		return c.json([
+			{
+				id: "fdm",
+				title: "FDM 形状比較（仮設定）",
+				profile: printProfile.parse({}),
+				evidence: "geometry",
+			},
+		]);
+	});
+	app.post("/print-runs", async (c) => {
+		pinPrint(c);
+		return c.json(
+			await scene.printing.start(startPrint.parse(await readJson(c))),
+			202,
+		);
+	});
+	app.get("/print-runs", (c) => {
+		pinPrint(c);
+		return c.json(
+			scene.printing.list(
+				z.coerce.number().int().positive().parse(c.req.query("revision")),
+			),
+		);
+	});
+	app.get("/print-runs/:id", (c) => {
+		pinPrint(c);
+		return c.json(scene.printing.get(candidateId.parse(c.req.param("id"))));
+	});
+	app.post("/print-runs/:id/cancel", async (c) => {
+		pinPrint(c);
+		return c.json(
+			await scene.printing.cancel(candidateId.parse(c.req.param("id"))),
+		);
+	});
+	app.post("/print-runs/:id/select", async (c) => {
+		pinPrint(c);
+		return c.json(
+			await scene.printing.select(
+				candidateId.parse(c.req.param("id")),
+				selectPrint.parse(await readJson(c)),
+				c.req.raw.signal,
+			),
+		);
+	});
+	app.get("/revisions/:revision/print/:id/:layout/:file", (c) => {
+		pinPrint(c);
+		const { bytes, file } = scene.printing.file(
+			z.coerce.number().int().positive().parse(c.req.param("revision")),
+			candidateId.parse(c.req.param("id")),
+			printHash.parse(c.req.param("layout")),
+			c.req.param("file"),
+		);
+		return new Response(new Uint8Array(bytes), {
+			headers: {
+				"content-type": file.id.endsWith(".json")
+					? "application/json"
+					: file.id.endsWith(".3mf")
+						? "model/3mf"
+						: "model/stl",
+				"content-disposition": `attachment; filename="${file.filename}"`,
+			},
+		});
+	});
 	app.post("/select", async (c) => {
 		const { baseRevision, part } = select.parse(await readJson(c));
 		return c.json(scene.select(baseRevision, part));
@@ -79,6 +175,19 @@ export function routes(scene: Studio) {
 	app.post("/projects/manage", async (c) =>
 		c.json(await scene.manage(manageProject.parse(await readJson(c)))),
 	);
+	app.get("/activity", (c) => c.json(scene.activity()));
+	app.post("/activity", async (c) =>
+		c.json(await scene.reportProgress(progressReport.parse(await readJson(c)))),
+	);
+	app.get("/candidates/:id/preview/:attempt", (c) => {
+		const png = scene.candidates.preview(
+			candidateId.parse(c.req.param("id")),
+			z.coerce.number().int().min(1).max(3).parse(c.req.param("attempt")),
+		);
+		return new Response(new Uint8Array(png), {
+			headers: { "content-type": "image/png", "cache-control": "no-store" },
+		});
+	});
 	app.get("/candidates", (c) => c.json(scene.listCandidates()));
 	app.get("/assistant", (c) => c.json({ model: scene.assistantModel }));
 	app.post("/assistant", async (c) =>

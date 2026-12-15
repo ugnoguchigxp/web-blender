@@ -1,14 +1,32 @@
 import { sql } from "drizzle-orm";
-import { blob, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import {
+	blob,
+	integer,
+	primaryKey,
+	sqliteTable,
+	text,
+} from "drizzle-orm/sqlite-core";
+import type { Activity } from "../../shared/schemas/activity";
 import type {
 	Brief,
 	CandidateRequest,
 	CandidateState,
 	ModelingRequest,
 } from "../../shared/schemas/candidate";
+import type {
+	PrintReport,
+	PrintRun,
+	PrintSelection,
+} from "../../shared/schemas/print";
 import type { Report } from "../../shared/schemas/scene";
 import type { CandidatePayload } from "../modules/scene/candidate-data";
 import type { Design } from "../modules/scene/design";
+
+export const textureAssets = sqliteTable("texture_assets", {
+	hash: text("hash").primaryKey(),
+	kind: text("kind", { enum: ["png", "uv"] }).notNull(),
+	bytes: blob("bytes", { mode: "buffer" }).notNull(),
+});
 
 export const projects = sqliteTable("projects", {
 	id: integer("id").primaryKey(),
@@ -80,7 +98,48 @@ export const candidateEvents = sqliteTable("candidate_events", {
 		.references(() => candidates.id),
 });
 
+export const modelingActivity = sqliteTable("modeling_activity", {
+	seq: integer("seq").primaryKey(),
+	projectId: integer("project_id")
+		.notNull()
+		.references(() => projects.id),
+	baseRevision: integer("base_revision")
+		.notNull()
+		.references(() => revisions.revision),
+	run: text("run").notNull(),
+	at: integer("at_ms").notNull(),
+	event: text("event", { mode: "json" }).$type<Activity>().notNull(),
+});
+
 export const identity = sqliteTable("scene_identity", {
 	singleton: integer("singleton").primaryKey(),
 	sceneId: text("scene_id").notNull(),
+});
+
+export const printRuns = sqliteTable("print_runs", {
+	id: text("id").primaryKey(),
+	revision: integer("revision")
+		.notNull()
+		.references(() => revisions.revision),
+	signature: text("signature").notNull(),
+	status: text("status").$type<PrintRun["status"]>().notNull(),
+	report: text("report", { mode: "json" }).$type<PrintReport>(),
+	hash: text("hash"),
+	error: text("error"),
+	createdAt: integer("created_at").notNull(),
+});
+export const printSelections = sqliteTable(
+	"print_selections",
+	{
+		runId: text("run_id")
+			.notNull()
+			.references(() => printRuns.id),
+		layoutId: text("layout_id").notNull(),
+		result: text("result", { mode: "json" }).$type<PrintSelection>().notNull(),
+	},
+	(table) => [primaryKey({ columns: [table.runId, table.layoutId] })],
+);
+export const printArtifacts = sqliteTable("print_artifacts", {
+	hash: text("hash").primaryKey(),
+	bytes: blob("bytes", { mode: "buffer" }).notNull(),
 });

@@ -19,6 +19,8 @@ CLI などの操作で版が進んだ場合は、現在の版を確認し、元�
 
 ## 外部エージェントから MCP で提案する
 
+印刷を希望する場合は [FDM の操作手順](llm.md#fdm-印刷を希望する場合) に従います。Web Blender の MCP では保存版に対して `print_check`、`print_read`、`print_cancel` を使えます。`saved.verified` は GLB の照合結果です。印刷ファイルは `print_read` の `run.selections[].files[]` にある版付き URL、バイト数、SHA-256 を使って確認します。配置は `reviewUrl` で選べます。接続先の画面がこれらに未対応の場合は Web Blender の作品ライブラリを使ってください。
+
 Web Blender 起動中に、stdio 対応クライアントの MCP サーバー設定へ登録します。パスは自分のチェックアウトの絶対パスに置き換えます。Web Blender のルートから直接起動する場合は `bun run mcp` です。Eumenes の登録アプリは同じ HTTP API を直接使うため、この設定は不要です。
 
 ```json
@@ -33,13 +35,14 @@ Web Blender 起動中に、stdio 対応クライアントの MCP サーバー設
 }
 ```
 
-接続後は「別の作品として、白いスタンドを作って。保存する前に画像を見せて」のように依頼します。会話アプリ側の AI が解釈と画像確認を担当し、Web Blender 側では追加の AI を呼びません。使えるツールは通常 6 個で、ホストがフォーム確認に対応しているときは 7 個です。
+接続後は「別の作品として、白いスタンドを作って。保存する前に画像を見せて」のように依頼します。会話アプリ側の AI が解釈と画像確認を担当し、Web Blender 側では追加の AI を呼びません。使えるツールは通常 7 個で、ホストがフォーム確認に対応しているときは 8 個です。ツールが更新されない場合は MCP クライアントで接続し直してください。
 
 | ツール | 使うタイミング |
 | --- | --- |
 | `project_list` | 作品名の一部を `query` に指定。縮小画像と `resumeUrl` を返す。閲覧では切り替わらない。他の作品なら利用者がリンクから「最新版で編集を再開」を押した後に読み直す |
 | `scene_read` | 最初は `{"summary":true}` で作品・部品・寸法値と操作を確認。全原稿と手順は `{}`、過去版は `sceneId` と `revision` を指定。編集元には現行版を使う |
 | `request_prepare` | 1 回の依頼につき 1 件。新規なら `mode: "new"`、修正なら `mode: "edit"`。保存前の案から続ける場合は `parent` に案の `id` と `hash` を指定 |
+| `request_progress` | 外部での長い原稿作成・再試行の節目に、`sceneId`、`baseRevision`、`requestId`、`message` を指定。公開する作業内容を 160 文字以内の 1 行で伝える。ローカル DB に残り、試行回数や版は変わらない |
 | `candidate_create` | 依頼 ID、元版、対象と変更を指定。新規は `createProject`。ひとつの案に複数操作を含めるときは `batch`。選択なしなら `selectedId: null` |
 | `candidate_read` | `running` の間は間を置き、同じ ID で照会。`image: true` で四面図、`source: true` で編集用の原稿と操作も取得。差分と未達を確認し、`reviewUrl` を示す |
 | `candidate_cancel` | 実行中の候補を取り消す。比較可能な案の破棄はブラウザから行う |
@@ -64,7 +67,18 @@ Web Blender 起動中に、stdio 対応クライアントの MCP サーバー設
 }
 ```
 
-返った `requestId` で `candidate_create` を呼びます。
+利用者は画面上部の「作業履歴」から受付を確認できます。原稿の準備に時間がかかる場合は、途中で `request_progress` を呼びます。報告するのは Web UI に表示してよい作業内容だけです。
+
+```json
+{
+  "sceneId": "0123456789abcdef0123456789abcdef",
+  "requestId": "197edc6c-d0c5-4703-8c1e-f23a000cfe97",
+  "baseRevision": 1,
+  "message": "外形を作成しました。中央の穴の寸法を調整中です。"
+}
+```
+
+依頼の `requestId` で `candidate_create` を呼びます。
 
 ```json
 {

@@ -1,5 +1,7 @@
 import { z } from "zod";
 import type { Brief } from "./candidate";
+import type { PrintReport } from "./print";
+import { surfaceTexture, type TextureBindings } from "./texture";
 
 const number = z.number().min(-1e6).max(1e6);
 const vec = z.tuple([number, number, number]);
@@ -21,6 +23,13 @@ export const sourceText = z
 export const expectations = z
 	.array(
 		z.discriminatedUnion("kind", [
+			z.strictObject({
+				kind: z.literal("span"),
+				part: partRef,
+				axis,
+				mm: dimension,
+				toleranceMm: number.nonnegative(),
+			}),
 			z.strictObject({
 				kind: z.literal("hole"),
 				part: partRef,
@@ -209,6 +218,15 @@ export type ProjectVersion = {
 };
 export const change = z.discriminatedUnion("type", [
 	...proposalChange.options,
+	z.strictObject({
+		type: z.literal("texture"),
+		bindings: z
+			.array(
+				z.strictObject({ part: partRef, texture: surfaceTexture.nullable() }),
+			)
+			.min(1)
+			.max(256),
+	}),
 
 	z.strictObject({
 		type: z.literal("openProject"),
@@ -265,6 +283,7 @@ export type PartDifference = {
 	afterSizeMm?: Vec;
 };
 export type Report = {
+	print?: PrintReport;
 	parts: Record<string, Part>;
 	warnings: string[];
 	queries: string[];
@@ -293,6 +312,7 @@ export type HistoryEntry = {
 	createdAt: string;
 };
 export type Scene = HistoryEntry & {
+	textures?: TextureBindings;
 	brief?: Brief;
 	projectId: number;
 	projectTitle: string;
@@ -322,6 +342,7 @@ export type Signal = {
 	busy: string | null;
 	error?: string;
 	candidateVersion?: number;
+	activityVersion?: number;
 };
 
 export function center(part: Part): Vec {

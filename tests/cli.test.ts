@@ -55,3 +55,16 @@ test("stdin is bounded in bytes and failed expectations are evaluation errors", 
 	expect(bad.status).toBe(1);
 	expect(JSON.parse(bad.stdout).status).toBe(422);
 });
+
+test("offline FDM checks preserve unknown support, reject zero requirements and malformed profiles", () => {
+	const args = ["check", "examples/tray.forma", "--print", "-"];
+	const result = cli(args, "{}");
+	expect(result.status).toBe(0);
+	expect(
+		JSON.parse(result.stdout).report.print.slice.supportGenerated,
+	).toBeNull();
+	const zero = cli(args, '{"objective":"requireZero"}');
+	expect(zero.status).toBe(1);
+	expect(JSON.parse(zero.stdout).detail.report.print.verdict).toBe("unknown");
+	expect(cli(args, '{"profile":{"lineWidthMm":0}}').status).toBe(2);
+});

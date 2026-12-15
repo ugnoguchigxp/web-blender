@@ -1,5 +1,9 @@
 import { desc, eq } from "drizzle-orm";
 import type {
+	ActivityFeed,
+	ProgressReport,
+} from "../../../shared/schemas/activity";
+import type {
 	AssistantRequest,
 	Brief,
 	ModelingRequest,
@@ -7,12 +11,31 @@ import type {
 	Review,
 } from "../../../shared/schemas/candidate";
 import {
+	compareScore,
+	type PrintReport,
+	printOptions,
+	printScore,
+	printSummary,
+} from "../../../shared/schemas/print";
+import {
 	type Edit,
 	proposalChange,
 	type Scene,
 	type Signal,
 } from "../../../shared/schemas/scene";
 import { type AppDatabaseClient, schema } from "../../db";
+import { checkPrint } from "../print/check";
+import { printStore } from "../print/runs";
+import {
+	activityLog,
+	cliWork,
+	measured,
+	operation,
+	recordActivity,
+	requestWork,
+	type Track,
+	type Work,
+} from "./activity";
 import { type Assistant, suggestion } from "./assistant";
 import { bindBrief, buildBrief, editingContext } from "./brief";
 import { Clarification, candidateStore, requestSignature } from "./candidates";
@@ -31,6 +54,8 @@ import { evaluate, exportModel, requireChecks } from "./engine";
 import type { EngineProcesses } from "./engine-process";
 import { meshes } from "./mesh";
 import { projectLibrary, storeProject } from "./projects";
+import { textureAssets } from "./texture-assets";
+import { textureGlb } from "./texture-glb";
 
 const r = schema.revisions;
 const meta = {
@@ -143,6 +168,7 @@ function plan(
 		case "new":
 			Object.assign(design, emptyDesign, {
 				brief: undefined,
+				textures: undefined,
 				navigation: { undo: null, redo: [] },
 				selectedId: null,
 				recipe: {
@@ -176,6 +202,23 @@ function plan(
 			});
 			label = "継続する検査条件を更新";
 			break;
+		case "texture": {
+			const changed = new Set<string>();
+			const textures = { ...design.textures };
+			for (const binding of change.bindings) {
+				const name = part(binding.part);
+				const id = design.partIds[name];
+				if (!id || changed.has(id))
+					throw new StudioError("部品ごとに1つの質感を指定してください");
+				changed.add(id);
+				if (binding.texture) textures[id] = binding.texture;
+				else delete textures[id];
+				if (change.bindings.length === 1) focus = name;
+			}
+			design.textures = textures;
+			label = `${focus ?? `${changed.size}部品`}のテクスチャーを更新`;
+			break;
+		}
 		case "pivot": {
 			focus = part(change.part);
 			const id = design.partIds[focus];
@@ -293,6 +336,7 @@ export async function studio(
 	if (!identity) throw new StudioError("シーン ID がありません", 503);
 	const { sceneId } = identity;
 	const library = projectLibrary(db);
+	const assets = textureAssets(db);
 	const findHead = () =>
 		db.read.select(columns).from(r).orderBy(desc(r.revision)).limit(1).get();
 	function head() {
@@ -319,6 +363,7 @@ export async function studio(
 		return Buffer.from(bytes);
 	}
 
+	const activity = activityLog(db);
 	const listeners = new Set<(s: Signal) => void>();
 	let selectedId: string | null = null;
 	let busy: string | null = null;
@@ -334,6 +379,7 @@ export async function studio(
 				: null,
 			busy,
 			candidateVersion: candidates.version(),
+			activityVersion: activity.version(),
 			libraryVersion: library.version(),
 		};
 	};
@@ -366,6 +412,7 @@ export async function studio(
 		design: Design,
 		evaluated: Evaluated,
 		project?: { id: number; title: string },
+		work?: Work,
 	) {
 		const { source, sourceHash, engine, report, glb, png } = evaluated;
 		await db.write.execute((writer) =>
@@ -397,6 +444,12 @@ export async function studio(
 							png,
 						})
 						.run();
+					if (work)
+						recordActivity(tx, work, {
+							phase: "saved",
+							revision: base + 1,
+							parts: Object.keys(report.parts).length,
+						});
 				},
 				{ behavior: "immediate" },
 			),
@@ -426,6 +479,7 @@ export async function studio(
 			sceneId,
 			brief: design.brief,
 			partIds: design.partIds,
+			textures: design.textures,
 			constraints: design.constraints,
 			pivots: design.pivots,
 			differences: design.differences,
@@ -459,6 +513,7 @@ export async function studio(
 	async function prepare(
 		row: WorkingRow,
 		edit: Edit,
+		track?: Track,
 		candidate?: { signal: AbortSignal; brief?: Brief },
 	) {
 		const { signal, brief } = candidate ?? {};
@@ -509,6 +564,7 @@ export async function studio(
 					"加工手順が失われます。寸法か加工手順を変更するか、別作品にしてください",
 				);
 		}
+		await track?.(operation(change));
 		const next = plan(row, change, prior);
 		const { design, renames } = next;
 		if (brief) design.brief = brief;
@@ -539,7 +595,9 @@ export async function studio(
 				source: prior.source,
 				sourceHash: prior.sourceHash,
 				engine: prior.engine,
-				report: prior.report,
+				report: prior.report.print
+					? { ...prior.report, print: undefined }
+					: prior.report,
 				glb,
 				png: file(prior.revision, "png"),
 				partMeshes: Object.keys(prior.report.parts).length
@@ -548,6 +606,19 @@ export async function studio(
 				label: undefined,
 				focus: undefined,
 			};
+			if (
+				candidate &&
+				design.brief?.print &&
+				Object.keys(design.partIds).length
+			) {
+				const { basis: _, ...settings } = design.brief.print;
+				evaluated.report.print = await checkPrint(
+					{ ...evaluated, partIds: design.partIds },
+					settings,
+					crypto.randomUUID(),
+					signal,
+				);
+			}
 			return {
 				project,
 				design,
@@ -559,6 +630,7 @@ export async function studio(
 		}
 		const evaluated = await evaluate(design.recipe.source, expected, {
 			processes,
+			onMeasure: track ? () => track({ phase: "checking" }) : undefined,
 			steps: design.recipe.steps,
 			enforceChecks: false,
 			// The library can start a blank workspace and navigation can return to
@@ -579,6 +651,22 @@ export async function studio(
 				});
 		}
 		design.partIds = partIds(design.partIds, names, row.revision + 1);
+		if (design.textures) {
+			const ids = new Set(Object.values(design.partIds));
+			const textures = Object.fromEntries(
+				Object.entries(design.textures).filter(([id]) => ids.has(id)),
+			);
+			design.textures = Object.keys(textures).length ? textures : undefined;
+			if (design.textures) {
+				evaluated.glb = textureGlb(
+					evaluated.glb,
+					design.partIds,
+					textures,
+					assets,
+				);
+				evaluated.partMeshes = meshes(evaluated.glb);
+			}
+		}
 		if (design.brief) design.brief = bindBrief(design.brief, design.partIds);
 		design.pivots = Object.fromEntries(
 			Object.values(design.partIds).flatMap((id) => {
@@ -606,6 +694,37 @@ export async function studio(
 		const outsideScope = allowed
 			? design.differences.filter((diff) => !allowed.has(diff.id))
 			: [];
+		if (candidate && design.brief?.print && names.length) {
+			const { basis: _, ...settings } = design.brief.print;
+			await track?.({ phase: "printingCheck" });
+			const result = await checkPrint(
+				{ ...evaluated, partIds: design.partIds },
+				printOptions.parse(settings),
+				crypto.randomUUID(),
+				signal,
+			);
+			if (
+				!fresh &&
+				!switching &&
+				!settings.allowSplit &&
+				design.differences.some(
+					(d) => d.kind === "removed" || d.fields.includes("shape"),
+				) &&
+				names.length > Object.keys(row.design.partIds).length
+			) {
+				result.blockers.push("部品の分割が許可されていません");
+				result.verdict = "failed";
+			}
+			evaluated.report.print = result;
+			await track?.({
+				phase: "printChecked",
+				detail: `${result.units.length} 部品の印刷方向を比較`,
+			});
+		}
+		await track?.(
+			measured(evaluated.report, outsideScope.length),
+			evaluated.png,
+		);
 		return {
 			project,
 			design,
@@ -640,7 +759,7 @@ export async function studio(
 		};
 	}
 	async function prepareRequest(input: ModelingRequest) {
-		return db.write.execute((writer) =>
+		const result = await db.write.execute((writer) =>
 			writer.transaction(
 				(tx) => {
 					const existing = tx
@@ -651,7 +770,7 @@ export async function studio(
 					if (existing) {
 						if (requestSignature(existing.input) !== requestSignature(input))
 							throw new StudioError("依頼 ID が使用済みです", 409);
-						return existing.brief;
+						return { brief: existing.brief, created: false };
 					}
 					current(input.baseRevision);
 					const row = working(input.baseRevision, input.parent);
@@ -660,14 +779,69 @@ export async function studio(
 						throw new StudioError("別の作品が開かれています", 409);
 					const brief = buildBrief(input, row.design);
 					tx.insert(requests).values({ id: input.id, input, brief }).run();
-					return brief;
+					recordActivity(tx, requestWork(input.id, input.baseRevision), {
+						phase: "registered",
+						checks: brief.requirements.length,
+						detail:
+							input.mode === "new"
+								? "新しい作品"
+								: input.parent
+									? "案を調整"
+									: "作品を調整",
+					});
+					return { brief, created: true };
 				},
 				{ behavior: "immediate" },
 			),
 		);
+		if (result.created) notify();
+		return result.brief;
+	}
+	async function reportProgress(input: ProgressReport) {
+		const { baseRevision, requestId, message } = input;
+		const result = await db.write.execute((writer) =>
+			writer.transaction(
+				(tx) => {
+					current(baseRevision);
+					const work = requestId
+						? requestWork(requestId, baseRevision)
+						: cliWork(baseRevision);
+					if (requestId) {
+						const fixed = prepared(requestId);
+						if (
+							fixed.input.baseRevision !== baseRevision ||
+							fixed.attempts >= 3 ||
+							(fixed.lastId &&
+								!["failed", "invalid"].includes(
+									candidates.get(fixed.lastId).status,
+								))
+						)
+							throw new StudioError(
+								"この依頼には作業報告を追加できません",
+								409,
+							);
+					}
+					const log = schema.modelingActivity;
+					const last = tx
+						.select({ event: log.event })
+						.from(log)
+						.where(eq(log.run, work.run))
+						.orderBy(desc(log.seq))
+						.limit(1)
+						.get()?.event;
+					if (last?.phase === "reported" && last.detail === message)
+						return false;
+					recordActivity(tx, work, { phase: "reported", detail: message });
+					return true;
+				},
+				{ behavior: "immediate" },
+			),
+		);
+		if (result) notify();
+		return { baseRevision, requestId, recorded: true };
 	}
 	const candidates = candidateStore(db, {
-		async prepare(request, signal) {
+		async prepare(request, signal, track) {
 			const fixed =
 				"requestId" in request && request.requestId
 					? prepared(request.requestId)
@@ -682,8 +856,13 @@ export async function studio(
 				change?: Edit["change"];
 			} =
 				"prompt" in request
-					? await prepareAssistant(row, request, signal)
-					: await prepare(row, request, { signal, brief: fixed?.brief });
+					? await prepareAssistant(row, request, signal, track)
+					: await prepare(
+							row,
+							request,
+							(step) => track({ ...step, attempt: fixed?.attempts }),
+							{ signal, brief: fixed?.brief },
+						);
 			const { design, evaluated, outsideScope, label } = result;
 			const { source, sourceHash, engine, report, glb, png } = evaluated;
 			let cumulativeDifferences = design.differences;
@@ -743,6 +922,7 @@ export async function studio(
 		row: WorkingRow,
 		request: AssistantRequest,
 		signal: AbortSignal,
+		track: Track,
 	) {
 		if (!assistant) throw new StudioError("LLM が設定されていません", 503);
 		const png = (buffer: Buffer) =>
@@ -776,14 +956,23 @@ export async function studio(
 			image,
 			view: request.newProject || row.draft ? undefined : request.view,
 		};
+		if (assistant.plan) await track({ phase: "planning" });
 		const plan = await assistant.plan?.({ request: frozen, scene }, signal);
 		if (plan?.question) throw new Clarification(plan.question);
+		if (
+			request.print &&
+			plan?.print?.objective === "requireZero" &&
+			request.print.objective !== "requireZero"
+		)
+			throw new Clarification(
+				"画面ではサポート材の削減を選んでいます。ゼロ必須は形状検査では確認できません。比較を続けますか？",
+			);
 		const scope =
 			request.selectedOnly && request.selectedId
 				? [request.selectedId]
 				: plan?.scope;
 		const brief =
-			plan || request.newProject || request.parent
+			plan || request.newProject || request.parent || request.print
 				? buildBrief(
 						{
 							id: request.id,
@@ -796,9 +985,11 @@ export async function studio(
 							amendments: plan?.amendments ?? [],
 							assumptions: plan?.assumptions ?? [],
 							roles: plan?.roles ?? {},
+							print: request.print ? undefined : plan?.print,
 							scope,
 						},
 						row.design,
+						request.print,
 					)
 				: undefined;
 		let feedback: unknown;
@@ -811,10 +1002,18 @@ export async function studio(
 			  })
 			| undefined;
 		const attempted = new Set<string>();
+		let best: typeof lastInvalid | undefined;
+		let bestRisk: number[] = [];
+		const attempts: NonNullable<PrintReport["attempts"]> = [];
 		for (let attempt = 1; attempt <= 3; attempt++) {
 			signal.throwIfAborted();
 			let change: Edit["change"] | undefined;
 			let repeated = false;
+			const progress: Track = (step, png) => track({ ...step, attempt }, png);
+			await progress({
+				phase: "designing",
+				checks: brief?.requirements.length,
+			});
 			try {
 				const suggested = suggestion.parse(
 					await assistant.suggest(
@@ -835,6 +1034,7 @@ export async function studio(
 					throw new StudioError("依頼された作品だけを変更してください");
 				const signature = requestSignature(change);
 				repeated = attempted.has(signature);
+				if (repeated && best) return { ...best, attempts: attempt };
 				if (repeated && lastInvalid)
 					return { ...lastInvalid, attempts: attempt };
 				if (repeated)
@@ -851,12 +1051,19 @@ export async function studio(
 						expectations: suggested.expectations,
 						scope: brief?.scope ?? scope,
 					},
+					progress,
 					{ signal, brief },
 				);
 				const { report } = next.evaluated;
 				lastImage = png(next.evaluated.png);
 				const failed = report.checks.filter((c) => !c.passed);
-				const measurable = !failed.length && !next.outsideScope.length;
+				const print = report.print;
+				const measurable =
+					!failed.length &&
+					!next.outsideScope.length &&
+					!print?.blockers.length;
+				if (measurable && assistant.review)
+					await progress({ phase: "reviewing" });
 				const review = measurable
 					? await assistant.review?.(
 							{
@@ -865,24 +1072,65 @@ export async function studio(
 									brief,
 									change,
 									differences: next.design.differences,
-									report,
+									report: print
+										? { ...report, print: printSummary(print) }
+										: report,
 								},
 								image: lastImage,
 							},
 							signal,
 						)
 					: undefined;
-				if ((measurable && review?.passed !== false) || attempt === 3)
-					return { ...next, attempts: attempt, review, change };
+				const evaluated = { ...next, attempts: attempt, review, change };
+				const score = print && printScore(print);
+				if (print && score) {
+					attempts.push({
+						attempt,
+						geometryHash: print.geometryHash,
+						goalsMet: measurable && review?.passed !== false,
+						peakMm2: score.peak,
+						totalMm2: score.total,
+						advice: suggested.printAdvice,
+					});
+					print.attempts = attempts;
+				}
+				if (measurable && review?.passed !== false) {
+					if (!print || !score) return evaluated;
+					if (best && compareScore(score.rank, bestRisk) >= 0)
+						return { ...best, attempts: attempt };
+					best = evaluated;
+					bestRisk = score.rank;
+					if (
+						(score.total !== null && score.total <= 1e-6) ||
+						attempt === 3 ||
+						(print.options.unitMode === "undecided" && print.units.length > 1)
+					)
+						return evaluated;
+				}
+				if (attempt === 3 || print?.options.objective === "requireZero")
+					return best ? { ...best, attempts: attempt } : evaluated;
 				lastInvalid = { ...next, attempts: attempt, review, change };
+				await progress({
+					phase: "retrying",
+					detail: next.outsideScope.length
+						? "変更範囲を修正"
+						: failed.length
+							? `未達の条件 ${failed.length} 件を修正`
+							: print
+								? "印刷時の張り出しと接地を見直し"
+								: "外観を見直し",
+				});
 				feedback = {
 					change,
 					failed,
 					outsideScope: next.outsideScope,
 					review,
 					contacts: report.contacts,
+					print: print ? printSummary(print) : undefined,
+					remainingAttempts: 3 - attempt,
 				};
 			} catch (e) {
+				if (best && !signal.aborted) return { ...best, attempts: attempt };
 				if (
 					signal.aborted ||
 					attempt === 3 ||
@@ -890,6 +1138,7 @@ export async function studio(
 					repeated
 				)
 					throw e;
+				await progress({ phase: "retrying", detail: "操作を見直し" });
 				feedback = {
 					change,
 					error: e instanceof Error ? e.message : "入力を評価できません",
@@ -989,8 +1238,18 @@ export async function studio(
 		);
 	}
 
+	const printing = printStore(
+		db,
+		(n) => {
+			const row = revision(n);
+			return { ...row, partIds: row.design.partIds, glb: file(n, "glb") };
+		},
+		notify,
+	);
 	return {
 		sceneId,
+		assets,
+		printing,
 		library,
 		listCandidates: () =>
 			candidates.list(library.candidateFilter(head().projectId)),
@@ -1014,6 +1273,29 @@ export async function studio(
 		candidates,
 		assistantModel: assistant?.model ?? null,
 		prepareRequest,
+		reportProgress,
+		activity(): ActivityFeed {
+			const { projectId, revision } = head();
+			const events = activity.list(projectId);
+			const active = new Set(candidates.active());
+			return {
+				projectId,
+				revision,
+				events,
+				active: [
+					...printing.active(projectId),
+					...new Set(
+						events
+							.filter(
+								({ run, event }) =>
+									(event.candidateId && active.has(event.candidateId)) ||
+									(busy === "cli" && run === cliWork(revision).run),
+							)
+							.map((e) => e.run),
+					),
+				],
+			};
+		},
 		ask,
 		propose,
 		rebase(id: string, newId: string, baseRevision: number) {
@@ -1082,11 +1364,18 @@ export async function studio(
 			if (busy) throw new StudioError("別の編集を評価中です", 409);
 			const before = selectionVersion;
 			busy = edit.actor;
+			const work = edit.actor === "cli" ? cliWork(row.revision) : undefined;
+			const track: Track | undefined = work
+				? async (step) => {
+						await db.write.execute((tx) => recordActivity(tx, work, step));
+						notify();
+					}
+				: undefined;
 			let error: string | undefined;
 			try {
 				notify();
 				const { project, design, evaluated, outsideScope, label, focus } =
-					await prepare(row, edit);
+					await prepare(row, edit, track);
 				if (outsideScope.length)
 					throw new StudioError("指定範囲の外にも変更があります", 422, {
 						outsideScope,
@@ -1114,6 +1403,7 @@ export async function studio(
 					design,
 					evaluated,
 					project,
+					work,
 				);
 				selectedId =
 					selectionVersion === before ? design.selectedId : selectedId;
@@ -1122,6 +1412,7 @@ export async function studio(
 				return read();
 			} catch (e) {
 				error = e instanceof StudioError ? e.message : "編集に失敗しました";
+				await track?.({ phase: "failed" });
 				throw e;
 			} finally {
 				busy = null;

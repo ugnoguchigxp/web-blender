@@ -136,6 +136,17 @@ async function measure(
 		}
 		if (expected.kind === "hole" || expected.kind === "tray")
 			return measureInterior(probe, expected, parts[expected.part]);
+		if (expected.kind === "span") {
+			const actual =
+				parts[expected.part]?.size?.["xyz".indexOf(expected.axis)] ?? null;
+			return {
+				expected,
+				actual,
+				passed:
+					actual !== null &&
+					Math.abs(actual - expected.mm) <= expected.toleranceMm,
+			};
+		}
 		if (expected.kind === "size" || expected.kind === "bottom") {
 			const actual = Object.hasOwn(parts, expected.part)
 				? (parts[expected.part]?.[
@@ -179,6 +190,8 @@ function explainCheck(check: Report["checks"][number]) {
 			hint: "計測不能です。部品と、測定位置が形状の内側にあるか確認してください",
 		};
 	const delta = (a: number, b: number) => Number((a - b).toFixed(5));
+	if (expected.kind === "span" && typeof actual === "number")
+		return { ...check, deviation: delta(actual, expected.mm) };
 	if (
 		typeof actual === "number" &&
 		(expected.kind === "section" || expected.kind === "slope")
@@ -259,6 +272,7 @@ export async function evaluate(
 		steps?: GeometryChange[];
 		enforceChecks?: boolean;
 		allowEmpty?: boolean;
+		onMeasure?: () => Promise<void>;
 		signal?: AbortSignal;
 		processes?: EngineProcesses;
 	} = {},
@@ -300,6 +314,7 @@ export async function evaluate(
 				String(raw?.error ?? "形状を生成できません").slice(0, 500),
 			);
 
+		await options.onMeasure?.();
 		const report = inspect(raw, options.allowEmpty === true);
 
 		const glbBytes = await artifact(glb);

@@ -1,12 +1,12 @@
 import { resolve } from "node:path";
 import { localAddress } from "../../shared/origin";
+import { textureLimit } from "../../shared/schemas/texture";
 import { createDbRuntime } from "../db";
 import {
 	type Assistant,
 	configuredAssistant,
 } from "../modules/scene/assistant";
 import { createEngineProcesses } from "../modules/scene/engine-process";
-import { inputLimit } from "../modules/scene/io";
 import { studio } from "../modules/scene/service";
 import { localEnv } from "./env";
 import { createApp } from "./hono";
@@ -26,13 +26,14 @@ export async function serve(assistant?: Assistant) {
 			processes,
 		);
 		await scene.candidates.recover();
+		await scene.printing.recover();
 		const app = createApp(scene, origin);
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
 			port,
 			fetch: app.fetch,
 			idleTimeout: 60,
-			maxRequestBodySize: inputLimit,
+			maxRequestBodySize: textureLimit,
 		});
 		console.log(origin);
 		async function stop() {
@@ -41,6 +42,7 @@ export async function serve(assistant?: Assistant) {
 			try {
 				await server.stop(true);
 				await scene.candidates.close();
+				await scene.printing.close();
 			} finally {
 				await processes.close();
 				await db.close();

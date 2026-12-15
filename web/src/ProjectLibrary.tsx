@@ -6,6 +6,7 @@ import type {
 	Scene,
 } from "../../shared/schemas/scene";
 import { Dialog } from "./Dialog";
+import { PrintPanel } from "./PrintPanel";
 import { initialProject, initialRevision, pinned } from "./sceneLink";
 import { api } from "./useScene";
 import "./projects.css";
@@ -42,6 +43,12 @@ export function ProjectLibrary({
 	const [selected, select] = useState(initialProject ?? scene.projectId);
 	const [history, setHistory] = useState<ProjectVersion[]>([]);
 	const [chosen, choose] = useState<number | undefined>(initialRevision);
+	const [printing, print] = useState(() => {
+		const run = new URLSearchParams(location.search).get("print");
+		return initialRevision && run && /^[0-9a-f-]{36}$/i.test(run)
+			? { revision: initialRevision, run }
+			: undefined;
+	});
 	const [pending, setPending] = useState(false);
 	const [problem, fail] = useState("");
 	const [reload, load] = useState(0);
@@ -123,6 +130,14 @@ export function ProjectLibrary({
 			load((n) => n + 1);
 		}
 	}
+	if (printing)
+		return (
+			<PrintPanel
+				revision={printing.revision}
+				initial={printing.run}
+				close={() => print(undefined)}
+			/>
+		);
 	return (
 		<Dialog
 			title="作品ライブラリ"
@@ -237,6 +252,12 @@ export function ProjectLibrary({
 									))}
 								</select>
 								<p>{sizes(version)}</p>
+								<button
+									type="button"
+									onClick={() => print({ revision: version.revision, run: "" })}
+								>
+									3D プリント · 姿勢を検査
+								</button>
 								<div>
 									{["glb", "png", "stl", "3mf", "obj", "step"].map((f) => (
 										<a key={f} href={file(version.revision, f)} download>

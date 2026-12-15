@@ -24,6 +24,11 @@ const assistant: Assistant = {
 					: undefined,
 		};
 	},
+	async review({ request }) {
+		// Keep a new draft in review long enough to observe its in-flight image.
+		if (request.newProject) await Bun.sleep(2200);
+		return { passed: true, summary: "四面図を確認しました" };
+	},
 	async suggest({ request, scene }) {
 		const { revision, partIds } = sceneContext.parse(scene);
 		if (request.newProject) {

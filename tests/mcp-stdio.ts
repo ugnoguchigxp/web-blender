@@ -15,7 +15,8 @@ const transport = new StdioClientTransport({
 try {
 	await client.connect(transport);
 	const { tools } = await client.listTools();
-	assert.equal(tools.length, 6);
+	assert.equal(tools.length, 7);
+	assert.ok(tools.some((tool) => tool.name === "request_progress"));
 	const call = async (name: string, input: Record<string, unknown>) => {
 		const r = await client.callTool({ name, arguments: input });
 		assert.ok(!r.isError, JSON.stringify(r.content).slice(0, 250));
@@ -167,6 +168,16 @@ if (process.argv.includes("--disposable")) {
 				scope: index ? ["rest"] : undefined,
 				prompt: ["卓上スタンドを作って", "少し起こして", "半分戻して"][index],
 			});
+			const update = await session.call("request_progress", {
+				sceneId,
+				requestId,
+				baseRevision: 1,
+				message: "スタンドの角度を調整中",
+			});
+			assert.equal(
+				z.object({ recorded: z.boolean() }).parse(update).recorded,
+				true,
+			);
 			const id = uuid();
 			await session.call("candidate_create", {
 				id,

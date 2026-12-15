@@ -13,6 +13,7 @@ import { readText } from "./io";
 
 export const suggestion = z.strictObject({
 	change,
+	printAdvice: z.string().trim().min(1).max(500).optional(),
 	expectations: expectations.default([]),
 });
 export type Suggestion = z.infer<typeof suggestion>;
@@ -106,6 +107,7 @@ export function configuredAssistant(
 									selectedOnly: request.selectedOnly,
 									view: request.view,
 									newProject: request.newProject,
+									print: request.print,
 									scene,
 									feedback,
 								}),
@@ -175,6 +177,7 @@ export function configuredAssistant(
 					"Act as the designer. Separate explicit measurable requirements from assumptions. Use an exact substring of the current user request as each quote. Carry existing requirements automatically. Add only new ones. Amend by zero-based index only if the user explicitly requested that exact change. Never relax tolerances on your own.",
 					"For newProject plan distinct named parts with roles keyed by ASCII name. Leave scope absent. For edits infer the narrowest scope of existing parts by role or position. The prior context describes the state before the last change. For a partial reversal calculate the fraction of that delta. Avoid pinning assumed values as requirements.",
 					"Use hole for each specified vertical round through bore and tray for a rectangular open top. bottom means the center of the lowest edge, not the bounding box center. For ambiguous targets or missing essential fit data ask one short question using partNumbers. Without a camera confirm screen-relative directions using the front view (right = +X). Use Japanese for assumptions, roles and questions.",
+					"For FDM/FFF design requests specify print with basis.kind prompt and an exact user quote, or honor the explicit UI print settings. Omit print for unrelated work and to inherit existing print conditions. Use minimize for less support, requireZero only for a mandatory zero (not verifiable by geometry alone). Respect single or separate fabrication, no splitting without permission, protected faces and fixed orientation. Do not invent machine settings. Use span for a single specified axis, keep required dimensions and clearances. Ask if print settings conflict.",
 				],
 				input,
 				signal,
@@ -195,6 +198,7 @@ export function configuredAssistant(
 					"Honor the frozen brief, use its part names and include required numeric parameters as separate simple assignments. New work requires createProject with a title and full source. Use params, updateStep (zero-based) or batch for adjustments. Use updateStep to adjust an existing cutter add or shell. Keep the original type and name. The source is materialized, recipeSource is the starting source before steps. Do not flatten existing steps. Additional checks do not replace mandatory goals.",
 					'For rounded vertical edges use | bevel(vertical, 2, segs=8). Colors use | mat("blue", color=(0.10,0.29,0.85)). For a grounded panel tilted toward +Y start with a centered vertical box, move by (0,-thickness/2,height/2), rot(-angle,0,0), then move to its support. Avoid intersections.',
 					"If feedback is present the image is the rejected attempt, redo from the original state and correct the cause. Never retry an identical operation. Do not lower a stated target.",
+					"When the brief includes print, include printAdvice in Japanese explaining the intended use, assumptions, proposed base face and reasons for any changes. Retain the use pose and let geometry checks compare bed orientations first. For remaining issues consider sloping undersides, short supported bridges, accessible openings and permanent reinforcement. Only split when allowed. Keep protected surfaces, fit, load direction and edit scope. Do not model disposable supports. Correct the locations in measured print feedback without sacrificing function. Never claim support mass, strength or guaranteed printability.",
 				],
 				input,
 				signal,
@@ -206,6 +210,7 @@ export function configuredAssistant(
 				reviewSchema,
 				[
 					"Check the four views of the proposed result for missing parts, wrong directions, colors, visible gaps and proportions. Trust numeric measurements over perspective. Set passed false for a clear mismatch. Describe changes, preserved features and uncertainty briefly in Japanese for a non-modeler. Do not claim real-world fit or saving.",
+					"For print work summarize measured contact, unsupported regions, bridge and wall risks and the recommended bed direction. Geometry is a screening estimate. Do not infer support-free printing or grams. Preserve unknowns and distinguish removable supports from structural joints.",
 				],
 				input,
 				signal,

@@ -5,6 +5,7 @@ import {
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { localAddress } from "../shared/origin";
+import { progressReport } from "../shared/schemas/activity";
 import {
 	candidateHash,
 	candidateId,
@@ -12,6 +13,7 @@ import {
 	modelingRequest,
 	proposal,
 } from "../shared/schemas/candidate";
+import { type PrintRun, startPrint } from "../shared/schemas/print";
 import { partId, proposalChange } from "../shared/schemas/scene";
 
 const sceneId = z.string().regex(/^[a-f0-9]{32}$/);
@@ -84,7 +86,13 @@ export function createMcp(
 	timeout = 15000,
 ) {
 	const { origin } = localAddress();
-	const mcp = new McpServer({ name: "web-blender", version: "1.1.0" });
+	const mcp = new McpServer(
+		{ name: "web-blender", version: "1.2.0" },
+		{
+			instructions:
+				"Register the user's request with request_prepare before drafting so the Web UI shows it. During longer work use request_progress at meaningful milestones. Only send brief public updates about work performed, never private reasoning, code, or credentials. Candidate evaluation and saving are tracked automatically.",
+		},
+	);
 	async function request(
 		path: string,
 		pin: string | undefined,
@@ -179,11 +187,70 @@ export function createMcp(
 			});
 		},
 	);
+	const printKey = z.strictObject({ sceneId, runId: candidateId });
+	const printOutput = z.object({ sceneId, run: object, reviewUrl: z.string() });
+	function printResult(pin: string, run: PrintRun) {
+		const url = resume(pin, run.projectId, run.revision);
+		return result({
+			sceneId: pin,
+			reviewUrl: `${url}&print=${run.runId}`,
+			run: {
+				...run,
+				selections: run.selections.map((s) => ({
+					...s,
+					files: s.files.map((f) => ({
+						...f,
+						url: `${origin}/api/revisions/${run.revision}/print/${run.runId}/${s.layoutId}/${f.id}?sceneId=${pin}`,
+					})),
+				})),
+			},
+		});
+	}
+	mcp.registerTool(
+		"print_check",
+		{
+			description:
+				"Inspect a saved revision for FDM printing. Supply scene_read revision, projectId and glbHash, a new UUID and print options. Geometry only. Poll print_read and open reviewUrl to choose placement. Does not edit or print.",
+			inputSchema: startPrint.extend({ sceneId }),
+			outputSchema: printOutput,
+		},
+		async ({ sceneId: pin, ...body }, { signal }) =>
+			printResult(
+				pin,
+				await (await request("print-runs", pin, signal, body)).json(),
+			),
+	);
+	for (const action of ["read", "cancel"] as const) {
+		const read = action === "read";
+		mcp.registerTool(
+			`print_${action}`,
+			{
+				description: read
+					? "Read progress, warnings, placements and selected files. Null support values are unverified."
+					: "Cancel a saved revision inspection. Leaves the model unchanged.",
+				inputSchema: printKey,
+				outputSchema: printOutput,
+				annotations: { readOnlyHint: read },
+			},
+			async ({ sceneId: pin, runId }, { signal }) =>
+				printResult(
+					pin,
+					await (
+						await request(
+							`print-runs/${runId}${read ? "" : "/cancel"}`,
+							pin,
+							signal,
+							read ? undefined : {},
+						)
+					).json(),
+				),
+		);
+	}
 	mcp.registerTool(
 		"request_prepare",
 		{
 			description:
-				"Register one user turn BEFORE modeling. New work uses mode new. For an edit supply projectId or a ready parent {id,hash}. Use exact prompt quotes for mandatory checks, separate assumptions, roles and optional allowed parts. Requirements carry forward. Only amend an indexed requirement on explicit new user instructions. Use the same requestId for up to 3 attempts.",
+				"Register one user turn BEFORE modeling so the Web UI shows receipt. Use request_progress for longer work before candidate_create. New work uses mode new. For an edit supply projectId or a ready parent {id,hash}. Use exact prompt quotes for mandatory checks, separate assumptions, roles and optional allowed parts. Requirements carry forward. Only amend an indexed requirement on explicit new user instructions. Use the same requestId for up to 3 attempts. For FDM, set print with basis.quote, preserve dimensions and protected faces, prefer a broad base and gradual slopes. Compare poses before redesign. Explain assumptions and changes. requireZero cannot pass a geometry-only inspection.",
 			inputSchema: modelingRequest.extend({ sceneId }),
 			outputSchema: z.object({
 				sceneId,
@@ -198,6 +265,36 @@ export function createMcp(
 			);
 			if (brief.id !== input.id) throw new Error("request_mismatch");
 			return result({ sceneId: pin, requestId: input.id, brief });
+		},
+	);
+	mcp.registerTool(
+		"request_progress",
+		{
+			description:
+				"Post a short public milestone in the user's language while drafting a registered request or preparing a repair. State observable work only, e.g. '台座と背板を作成。接合部を調整中です。'. No reasoning, scripts or secrets. Does not save or consume an attempt.",
+			inputSchema: progressReport.extend({ sceneId, requestId: candidateId }),
+			outputSchema: z.object({
+				sceneId,
+				requestId: candidateId,
+				baseRevision: revision,
+				recorded: z.literal(true),
+			}),
+			annotations: { destructiveHint: false },
+		},
+		async ({ sceneId: pin, ...input }, { signal }) => {
+			const receipt = z
+				.object({
+					requestId: candidateId,
+					baseRevision: revision,
+					recorded: z.literal(true),
+				})
+				.parse(await (await request("activity", pin, signal, input)).json());
+			if (
+				receipt.requestId !== input.requestId ||
+				receipt.baseRevision !== input.baseRevision
+			)
+				throw new Error("request_mismatch");
+			return result({ sceneId: pin, ...receipt });
 		},
 	);
 	mcp.registerTool(

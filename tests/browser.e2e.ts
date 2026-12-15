@@ -1370,3 +1370,117 @@ test("a question about unselected parts shows the numbered front view and retain
 	await expect(input).toHaveValue(/片方だけ少し変えて.*回答/s);
 	expect(cli(["scene"]).revision).toBe(base.revision);
 });
+
+test("activity is visible with the inspector closed, survives reload and opens the matching candidate", async ({
+	page,
+}) => {
+	const current: Scene = cli(["scene"]);
+	const base: Scene = cli(["edit", "-", "--base", String(current.revision)], {
+		type: "createProject",
+		title: "進捗の検証",
+		source: await readFile("examples/stand.forma", "utf8"),
+	});
+	await page.goto(origin);
+	const bar = page.getByRole("button", { name: "作業履歴" });
+	const timeline = page.locator("#work-trace-list");
+	await expect(bar).toContainText(`r${base.revision} を保存`);
+	cli(["progress", "台座の寸法を検討中", "--base", String(base.revision)]);
+	await expect(bar).toContainText("台座の寸法を検討中");
+	const send = (path: string, data: object) =>
+		page.request.post(`${origin}/api/${path}?sceneId=${base.sceneId}`, {
+			data: { baseRevision: base.revision, ...data },
+		});
+	const requestId = crypto.randomUUID();
+	expect(
+		(
+			await send("requests", {
+				id: requestId,
+				mode: "edit",
+				prompt: "背板を少し起こす",
+			})
+		).ok(),
+	).toBe(true);
+	await expect(bar).toContainText("外部 AI の提案待ち");
+	expect(
+		(await send("activity", { requestId, message: "背板の角度を調整中" })).ok(),
+	).toBe(true);
+	await expect(bar).toContainText("背板の角度を調整中");
+	await page.reload();
+	await expect(bar).toContainText("背板の角度を調整中");
+	const id = crypto.randomUUID();
+	expect(
+		(
+			await send("candidates", {
+				id,
+				requestId,
+				actor: "cli",
+				selectedId: null,
+				change: { type: "params", values: { angle: 11 } },
+			})
+		).status(),
+	).toBe(202);
+	await expect(bar).toContainText("採用待ち");
+	await expect(page.locator(".candidatePanel")).toHaveCount(0);
+	await bar.click();
+	await expect(timeline).toContainText("実測完了");
+	await expect(timeline).toContainText("背板の角度を調整中");
+	await timeline.getByRole("button", { name: "候補を開く" }).first().click();
+	await expect(
+		page
+			.locator(".candidatePanel")
+			.getByRole("combobox", { name: "候補", exact: true }),
+	).toHaveValue(id);
+	expect(cli(["scene"]).revision).toBe(base.revision);
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.reload();
+	await bar.click();
+	await expect(timeline).toBeVisible();
+	expect(
+		await page
+			.locator(".workTrace")
+			.evaluate((el) => el.scrollWidth <= el.clientWidth),
+	).toBe(true);
+});
+
+test("live review shows an unsaved four-view preview and follows cancellation", async ({
+	page,
+}) => {
+	test.skip(collaboration !== "fixed", "Uses the local delayed reviewer");
+	const base: Scene = cli(["scene"]);
+	await page.goto(origin);
+	const bar = page.getByRole("button", { name: "作業履歴" });
+	await bar.click();
+	const id = crypto.randomUUID();
+	const response = await page.request.post(
+		`${origin}/api/assistant?sceneId=${base.sceneId}`,
+		{
+			data: {
+				id,
+				baseRevision: base.revision,
+				selectedOnly: false,
+				selectedId: null,
+				newProject: true,
+				prompt: "スタンドを作成",
+			},
+		},
+	);
+	expect(response.status()).toBe(202);
+	await expect(bar).toContainText("四面図で外観を確認中");
+	const preview = page.locator(".traceGroup").first().getByRole("img");
+	await expect
+		.poll(() => preview.evaluate((el) => (el as HTMLImageElement).naturalWidth))
+		.toBeGreaterThan(0);
+	expect(
+		(
+			await page.request.post(
+				`${origin}/api/candidates/${id}/cancel?sceneId=${base.sceneId}`,
+				{ data: {} },
+			)
+		).ok(),
+	).toBe(true);
+	await expect(bar).toContainText("停止しました");
+	await expect(
+		page.locator(".traceGroup").first().getByRole("img"),
+	).toHaveCount(0);
+	expect(cli(["scene"]).revision).toBe(base.revision);
+});

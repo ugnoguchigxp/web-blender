@@ -1,0 +1,527 @@
+dialog.motion {
+	inset: 0;
+	width: 100%;
+	height: 100dvh;
+	max-width: none;
+	max-height: none;
+	overflow: hidden;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	background: #15181e;
+	color: #dce1e9;
+}
+.motion[open] {
+	display: grid;
+	grid-template-rows: 54px minmax(0, 1fr);
+}
+.motionHead,
+.motionRow,
+.motionHead strong,
+.motionBadge,
+.motionButtons,
+.motionRates,
+.motionName,
+.motionReturn {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+.motionHead {
+	padding: 0 16px;
+	gap: 14px;
+	background: #191c22;
+	border-bottom: 1px solid #12151a;
+}
+.motionHead strong {
+	font-size: 14px;
+	white-space: nowrap;
+}
+.motionCaption svg,
+.motionHead strong svg {
+	color: var(--accent);
+}
+.motionTitle {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: #abb5c7;
+}
+.motionBadge {
+	color: #a6cbf6;
+	white-space: nowrap;
+	font-size: 12px;
+}
+.motionCollapse {
+	display: none;
+}
+.motionBody {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) clamp(270px, 24vw, 340px);
+	gap: 1px;
+	min-height: 0;
+}
+.motionViewer {
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
+	container-type: inline-size;
+}
+.motionSpace {
+	min-height: 0;
+	position: relative;
+	flex: 1;
+	background: radial-gradient(
+		ellipse at 50% 42%,
+		#4c596b 0%,
+		#323e50 53%,
+		#212935 100%
+	);
+}
+.motion canvas {
+	position: absolute;
+	inset: 0;
+	outline: none;
+}
+.motionCamera,
+.motionNotice span,
+.motionError {
+	position: absolute;
+	border-radius: 8px;
+	background: #121720c9;
+	border: 1px solid #ffffff17;
+	backdrop-filter: blur(10px);
+}
+.motionCamera {
+	left: 14px;
+	top: 14px;
+	padding: 3px;
+	display: flex;
+}
+.motionCamera button {
+	font-size: 12px;
+	padding: 6px 10px;
+}
+.motionNotice span {
+	left: 14px;
+	bottom: 14px;
+	padding: 6px 10px;
+	font-size: 11px;
+	color: #ced9eb;
+	max-width: calc(100% - 28px);
+	text-overflow: ellipsis;
+	overflow: hidden;
+	white-space: nowrap;
+	pointer-events: none;
+}
+.motionError {
+	bottom: 48px;
+	left: 50%;
+	transform: translateX(-50%);
+	width: max-content;
+	max-width: 94%;
+	display: flex;
+	align-items: center;
+	padding: 9px 14px;
+	gap: 10px;
+	background: #462b2e;
+	color: #ffcece;
+	overflow-wrap: anywhere;
+}
+.motion fieldset {
+	border: 0;
+	min-inline-size: 0;
+}
+.motionPanel {
+	overflow-y: auto;
+	scrollbar-width: thin;
+	min-height: 0;
+	background: var(--panel);
+}
+.motionSource,
+.motionParams,
+.motionMapping {
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+	padding: 18px;
+	border-bottom: 1px solid var(--line);
+	overflow-wrap: anywhere;
+}
+.motionCaption {
+	font-weight: 550;
+	color: #c8d2e2;
+	font-size: 12px;
+}
+.motionName {
+	align-items: baseline;
+}
+.motionName .tag {
+	flex-shrink: 0;
+	color: #b1d1ff;
+	background: #283c57;
+}
+.motionName strong {
+	line-height: 1.6;
+	font-weight: 550;
+}
+.motionPanel p,
+.motionIds {
+	font-size: 12px;
+	line-height: 1.75;
+	color: #aeb9c9;
+}
+.motionSource .primary {
+	padding: 10px;
+}
+.motionMapping {
+	gap: 5px;
+	border: none;
+	align-items: flex-start;
+}
+.motionCaption button,
+.motionMapping button {
+	padding: 4px 0;
+	color: #a1ccff;
+	font-size: 12px;
+}
+.motionClip {
+	display: grid;
+	gap: 8px;
+	font-size: 12px;
+}
+.motion select {
+	background: #171a21;
+	border: 1px solid #393e49;
+	border-radius: 6px;
+	color: inherit;
+	font: inherit;
+	padding: 7px;
+	min-width: 0;
+}
+.motionTabs {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	border-radius: 8px;
+	background: #171a21;
+	padding: 3px;
+	margin-bottom: 4px;
+}
+.motionParam strong {
+	flex: 1;
+	font-weight: 500;
+	font-size: 12px;
+}
+.motionMeasure,
+.motionValue,
+.motionScale,
+.motionTime {
+	font: 12px var(--mono);
+	font-variant-numeric: tabular-nums;
+	color: #acb9cd;
+}
+.motionValue,
+.motionMeasure {
+	color: #a6cdff;
+	white-space: nowrap;
+}
+.motionValue,
+.motionParam input[type="number"] {
+	width: 58px;
+	text-align: right;
+}
+.motionValue {
+	background: #292f39;
+	border-radius: 5px;
+	padding: 7px 6px;
+}
+.motion input[type="range"] {
+	width: 100%;
+	margin: 0;
+	height: 25px;
+	accent-color: #81bbff;
+	cursor: pointer;
+}
+.motion input[type="range"]:disabled {
+	cursor: default;
+}
+.motionScale {
+	font-size: 10.5px;
+	justify-content: space-between;
+}
+.motionIds summary {
+	cursor: pointer;
+}
+.motionIds p {
+	font: 11px / 1.6 var(--mono);
+	margin-top: 6px;
+}
+.motionTransport,
+.motionReturn {
+	background: #1c1f26;
+	padding: 9px 20px 15px;
+	border-top: 1px solid #101419;
+}
+.motionTransport .motionRow {
+	margin-top: 4px;
+	justify-content: space-between;
+	flex-wrap: wrap;
+}
+.motionTime {
+	white-space: nowrap;
+}
+.motionTime b {
+	color: #e1edff;
+}
+.motionButtons {
+	gap: 4px;
+}
+.motionButtons button {
+	padding: 8px;
+}
+.motionButtons .primary {
+	min-width: 104px;
+	padding: 9px 15px;
+}
+.motionRates {
+	font-size: 12px;
+}
+.motionReturn {
+	justify-content: center;
+	padding: 18px 8px;
+}
+.motionDrop {
+	position: absolute;
+	inset: 9px;
+	border-radius: 12px;
+	border: 2px dashed var(--accent);
+	background: #1d2f45dc;
+	pointer-events: none;
+	display: grid;
+	place-items: center;
+	font-size: 17px;
+}
+@container (max-width: 625px) {
+	.motionTransport {
+		padding: 3px 12px 8px;
+	}
+	.motionTransport .motionRow {
+		margin: 0;
+		gap: 5px;
+	}
+	.motionRates {
+		margin-left: auto;
+	}
+	.motionRates select {
+		padding: 4px;
+	}
+	.motionButtons {
+		gap: 1px;
+	}
+	.motionButtons button {
+		padding: 7px;
+	}
+	.motionTime {
+		font-size: 11px;
+	}
+}
+@container (max-width: 525px) {
+	.motionButtons {
+		width: 100%;
+		justify-content: center;
+		gap: 8px;
+	}
+	.motionCamera {
+		top: 7px;
+		left: 7px;
+	}
+	.motionCamera button {
+		padding: 5px 8px;
+	}
+	.motionNotice span {
+		bottom: 7px;
+		left: 7px;
+	}
+}
+@media (max-width: 690px) {
+	.motion[open] {
+		grid-template-rows: 48px minmax(0, 1fr);
+	}
+	.motionHead {
+		padding: 0 9px;
+		gap: 8px;
+	}
+	.motionHead strong {
+		font-size: 12.5px;
+	}
+	.motionTitle,
+	.motionHead .sep {
+		display: none;
+	}
+	.motionCollapse {
+		display: inline-flex;
+		padding: 7px;
+	}
+	.motionBody {
+		grid-template-columns: minmax(0, 1fr);
+		grid-template-rows: minmax(0, 1fr) minmax(0, 37%);
+	}
+	.motionBody.collapsed {
+		grid-template-rows: minmax(0, 1fr) 0;
+	}
+	.motionBody.collapsed .motionPanel {
+		display: none;
+	}
+	.motionSource,
+	.motionParams,
+	.motionMapping {
+		padding: 13px 16px;
+		gap: 10px;
+	}
+	.motionSource .motionCaption {
+		display: none;
+	}
+	.motionCamera {
+		flex-direction: column;
+		left: auto;
+		right: 7px;
+	}
+	.motionCamera button {
+		font-size: 11px;
+	}
+	.motionCamera svg {
+		display: none;
+	}
+}
+@media (max-width: 436px) {
+	.motionBadge {
+		display: none;
+	}
+	.motionHead button {
+		padding: 7px 5px;
+		font-size: 12px;
+	}
+}
+@media (max-width: 690px) and (max-height: 460px) {
+	.motionBody {
+		grid-template-columns: minmax(0, 1fr) 220px;
+		grid-template-rows: minmax(0, 1fr);
+	}
+	.motionBody.collapsed {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}
+.expressionPicker {
+	display: grid;
+	gap: 10px;
+}
+.expressionPicker strong {
+	color: var(--accent);
+}
+.expressionPicker .motionTabs {
+	margin: 0;
+}
+.expressionGrid {
+	display: grid;
+	grid-template-columns: repeat(12, minmax(0, 1fr));
+	gap: 5px;
+}
+.expressionGrid button {
+	grid-column: span 3;
+	min-height: 34px;
+	border: 1px solid #3e4653;
+	padding: 5px 1px;
+	font-size: 11.5px;
+	white-space: normal;
+	word-break: keep-all;
+	overflow-wrap: anywhere;
+}
+.idleChoice {
+	border-top: 1px solid var(--line);
+	padding-top: 7px;
+}
+.idleChoice label {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	margin: 0;
+	cursor: pointer;
+}
+.idleChoice input {
+	accent-color: var(--accent);
+	margin: 0;
+}
+.idleChoice button {
+	padding: 4px 6px;
+	color: #a1ccff;
+}
+.voiceTrack meter,
+.voiceOptions button {
+	flex: 1;
+	min-width: 0;
+}
+.voiceOptions button {
+	font-size: 12px;
+	padding-inline: 4px;
+}
+.voiceTrack .motionRow .motionValue {
+	flex: 0 0 48px;
+}
+.expressionGrid[data-group="motion"] button:nth-child(n + 5) {
+	grid-column: span 4;
+}
+.expressionGrid button[aria-pressed="true"] {
+	border-color: #6096d6;
+}
+.expressionPicker label {
+	font-size: 12px;
+	margin-top: 5px;
+}
+.motionPanel:has(.expressionPicker) .motionSource {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 9px;
+	padding-block: 14px;
+}
+.motionPanel:has(.expressionPicker) .motionName {
+	grid-column: 1 / -1;
+}
+.motionPanel:has(.expressionPicker) .motionSource .motionCaption {
+	display: none;
+}
+.motionPanel:has(.expressionPicker) .motionSource button {
+	font-size: 11px;
+	padding-inline: 2px;
+}
+@media (min-width: 691px) and (max-width: 1200px) {
+	.motionParams:has(.expressionPicker) {
+		padding-inline: 10px;
+	}
+}
+@media (max-width: 690px) {
+	.motionPanel:has(.expressionPicker) {
+		display: flex;
+		flex-direction: column;
+	}
+	.motionPanel:has(.expressionPicker) .motionSource {
+		order: 1;
+	}
+	.motionPanel:has(.expressionPicker) fieldset {
+		flex-shrink: 0;
+	}
+}
+.voiceTrack {
+	display: grid;
+	gap: 5px;
+	min-width: 0;
+}
+.voiceTrack .motionRow span {
+	flex: 1;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.voiceTrack audio {
+	width: 100%;
+	height: 38px;
+}

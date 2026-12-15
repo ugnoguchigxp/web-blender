@@ -85,6 +85,7 @@ export function modify(
 		{
 			type:
 				| "batch"
+				| "texture"
 				| "updateStep"
 				| "restore"
 				| "constraints"

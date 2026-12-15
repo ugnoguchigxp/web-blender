@@ -8,7 +8,7 @@ export function Dialog({
 	saving,
 }: {
 	title: string;
-	variant: "code" | "restore";
+	variant: "code" | "restore" | "printDialog";
 	children: ReactNode;
 	onClose: () => void;
 	error: string;

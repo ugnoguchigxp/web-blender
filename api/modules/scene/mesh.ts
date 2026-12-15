@@ -70,7 +70,14 @@ export function sameShape(before: PartMesh, after: PartMesh) {
 }
 
 // Sculta's scene GLB uses embedded buffers and Y-up metres.
-export function meshes(bytes: Uint8Array): Map<string, PartMesh> {
+export function meshes(
+	bytes: Uint8Array,
+	triangles?: (
+		name: string,
+		positions: Float64Array,
+		indices: Uint32Array,
+	) => void,
+): Map<string, PartMesh> {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	if (view.byteLength < 28 || view.getUint32(0, true) !== 0x46546c67)
 		throw invalid();
@@ -141,6 +148,42 @@ export function meshes(bytes: Uint8Array): Map<string, PartMesh> {
 					max.max(v);
 					v.toArray(positions, i * 3);
 				}
+				if (triangles) {
+					if ((primitive.mode ?? 4) !== 4) throw invalid();
+					const source =
+						primitive.indices === undefined
+							? null
+							: accessor(primitive.indices);
+					const count = source?.access.count ?? access.count;
+					if (count % 3 !== 0 || count > 4_000_000) throw invalid();
+					const indices = new Uint32Array(count);
+					for (let j = 0; j < count; j++) {
+						let value = j;
+						if (source) {
+							const type = source.access.componentType;
+							const size =
+								type === 5125 ? 4 : type === 5123 ? 2 : type === 5121 ? 1 : 0;
+							if (!size || source.access.type !== "SCALAR") throw invalid();
+							const start =
+								source.offset + j * (source.buffer.byteStride ?? size);
+							value =
+								size === 4
+									? data.getUint32(start, true)
+									: size === 2
+										? data.getUint16(start, true)
+										: data.getUint8(start);
+						}
+						if (value >= access.count) throw invalid();
+						indices[j] = value;
+					}
+					if (matrix.determinant() < 0)
+						for (let j = 0; j < count; j += 3) {
+							const first = indices[j] ?? 0;
+							indices[j] = indices[j + 1] ?? 0;
+							indices[j + 1] = first;
+						}
+					triangles(name, positions, indices);
+				}
 				vertices.push(positions);
 			}
 			const center = min.clone().add(max).multiplyScalar(0.5);
@@ -151,6 +194,10 @@ export function meshes(bytes: Uint8Array): Map<string, PartMesh> {
 			vertices.forEach((positions, idx) => {
 				const primitive = mesh.primitives[idx];
 				if (!primitive) throw invalid();
+				const surface = model.materials?.[primitive.material ?? -1] as
+					| { extras?: { formaSurface?: unknown } }
+					| undefined;
+				const texture = surface?.extras?.formaSurface;
 				for (let i = 0; i < positions.length; i += 3) {
 					v.fromArray(positions, i);
 					if (v.z - min.z <= 0.00001) {
@@ -165,6 +212,8 @@ export function meshes(bytes: Uint8Array): Map<string, PartMesh> {
 					INDICES: primitive.indices,
 				}).sort(([a], [b]) => a.localeCompare(b))) {
 					if (semantic === "POSITION" || index === undefined) continue;
+					// UVs and tangents added during texturing describe the material.
+					if (texture && /^(TANGENT|TEXCOORD_[01])$/.test(semantic)) continue;
 					const { access, buffer, offset } = accessor(index);
 					hash.update(
 						JSON.stringify([
@@ -183,9 +232,7 @@ export function meshes(bytes: Uint8Array): Map<string, PartMesh> {
 					);
 				}
 				hash.update(String(primitive.mode ?? 4));
-				material.update(
-					JSON.stringify(model.materials?.[primitive.material ?? -1] ?? null),
-				);
+				material.update(JSON.stringify(texture ?? surface ?? null));
 			});
 			if (
 				!Number.isFinite(center.lengthSq()) ||

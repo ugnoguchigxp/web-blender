@@ -77,6 +77,7 @@ button.icon {
 .app {
 	height: 100dvh;
 	display: grid;
+	grid-template-columns: minmax(0, 1fr);
 	grid-template-rows: 54px minmax(0, 1fr) 29px;
 	user-select: none;
 }
@@ -171,6 +172,21 @@ a.primary:hover {
 .codeBtn,
 .add {
 	border: 1px solid #3a404b;
+}
+.animationEntry {
+	color: #b3d5ff;
+	background: #24364e;
+	border: 1px solid #395678;
+	font-weight: 550;
+}
+.animationEntry:hover {
+	background: #30496b;
+}
+@media (max-width: 1000px) {
+	header .connect,
+	header .codeBtn span {
+		display: none;
+	}
 }
 .work {
 	display: grid;
@@ -579,6 +595,7 @@ input::-webkit-outer-spin-button {
 }
 footer {
 	padding: 0 14px;
+	white-space: nowrap;
 	gap: 12px;
 	border-top: 1px solid #12141a;
 	background: #191c22;
@@ -723,9 +740,10 @@ textarea {
 		padding: 0 10px;
 	}
 }
-@media (max-width: 500px) {
+@media (max-width: 595px) {
 	header .brand,
-	header .tag {
+	header .tag,
+	header .fill {
 		display: none;
 	}
 	header {
@@ -736,6 +754,22 @@ textarea {
 		min-width: 0;
 		flex: 1;
 		max-width: none;
+	}
+}
+@media (max-width: 420px) {
+	.animationEntry svg,
+	header .primary svg {
+		display: none;
+	}
+	header {
+		padding: 0 4px;
+		gap: 2px;
+	}
+	header button,
+	header .mobile,
+	header .codeBtn,
+	header .primary {
+		padding: 8px 5px;
 	}
 }
 @media (max-width: 690px) {
@@ -753,7 +787,7 @@ textarea {
 		grid-template-rows: 48px minmax(0, 1fr) 26px;
 	}
 	.work {
-		grid-template-columns: 1fr;
+		grid-template-columns: minmax(0, 1fr);
 	}
 	.inspector {
 		display: none;

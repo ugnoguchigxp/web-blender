@@ -5,7 +5,6 @@ import {
 	type TransformControlsMode,
 } from "three/addons/controls/TransformControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import {
 	type Change,
 	center,
@@ -14,6 +13,7 @@ import {
 	type Vec,
 } from "../../shared/schemas/scene";
 
+import { parseGlb } from "./glb";
 import { pinned } from "./sceneLink";
 
 export type Mode = "select" | TransformControlsMode;
@@ -25,31 +25,69 @@ const views = {
 } satisfies Record<string, Vec>;
 export type View = keyof typeof views;
 const V = T.Vector3;
+const surfaces = new WeakMap<
+	T.Mesh,
+	{ textured: T.MeshStandardMaterial; plain: T.MeshStandardMaterial }
+>();
+
+function showSurface(obj: T.Mesh, enabled: boolean) {
+	let pair = surfaces.get(obj);
+	if (!pair && !enabled && obj.material instanceof T.MeshStandardMaterial) {
+		const source = obj.material.userData.formaSurface;
+		if (!source) return;
+		const pbr = source.original?.pbrMetallicRoughness;
+		const plain = new T.MeshStandardMaterial({
+			roughness: pbr?.roughnessFactor ?? 1,
+			metalness: pbr?.metallicFactor ?? 0,
+			side: obj.material.side,
+		});
+		if (pbr?.baseColorFactor) plain.color.fromArray(pbr.baseColorFactor);
+		pair = { textured: obj.material, plain };
+		surfaces.set(obj, pair);
+	}
+	if (pair) obj.material = enabled ? pair.textured : pair.plain;
+}
+function disposeMaterials(materials: Set<T.Material>) {
+	const maps = new Set<T.Texture>();
+	for (const material of materials) {
+		for (const value of Object.values(material))
+			if (value instanceof T.Texture) maps.add(value);
+		material.dispose();
+	}
+	for (const map of maps) {
+		map.dispose();
+		if (typeof ImageBitmap !== "undefined" && map.image instanceof ImageBitmap)
+			map.image.close();
+	}
+}
 export function clean(root: T.Object3D) {
+	const materials = new Set<T.Material>();
 	root.traverse((o) => {
-		if (o instanceof T.Mesh || o instanceof T.Line) {
+		if (o instanceof T.SkinnedMesh) o.skeleton?.dispose();
+		if (o instanceof T.Mesh || o instanceof T.Line || o instanceof T.Points) {
 			o.geometry.dispose();
-			for (const m of [o.material].flat()) m.dispose();
+			for (const m of [o.material].flat()) materials.add(m);
+			const pair = o instanceof T.Mesh && surfaces.get(o);
+			if (pair) {
+				materials.add(pair.textured);
+				materials.add(pair.plain);
+				surfaces.delete(o);
+			}
 		}
 	});
+	disposeMaterials(materials);
 	root.removeFromParent();
 }
 
-export async function loadGlb(url: string, signal: AbortSignal) {
+export async function fetchGlb(url: string, signal: AbortSignal) {
 	const response = await fetch(pinned(url), {
 		signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
 	});
 	if (!response.ok) throw new Error("GLB を取得できません");
-	const manager = new T.LoadingManager();
-	manager.setURLModifier((url) => {
-		if (!url.startsWith("blob:") && !url.startsWith("data:"))
-			throw new Error("外部参照を含む GLB");
-		return url;
-	});
-	const gltf = await new GLTFLoader(manager).parseAsync(
-		await response.arrayBuffer(),
-		"",
-	);
+	return response.arrayBuffer();
+}
+export async function loadGlb(url: string, signal: AbortSignal) {
+	const gltf = await parseGlb(await fetchGlb(url, signal));
 	gltf.scene.rotation.x = Math.PI / 2;
 	gltf.scene.scale.setScalar(1000);
 	return gltf;
@@ -124,6 +162,7 @@ export function viewport(
 	let data: Scene | null = null;
 	let mode: Mode = "select";
 	let wire = false;
+	let textures = true;
 	let translucent = false;
 	const originalMaterials = new WeakMap<
 		T.Material,
@@ -202,7 +241,8 @@ export function viewport(
 				const mat = line.material as T.LineBasicMaterial;
 				mat.color.set(name === focus ? 0x86d2ff : 0x162635);
 				mat.opacity = name === focus ? 1 : 0.45;
-				line.visible = !wire || name === focus;
+				line.visible =
+					data?.textures && textures && !wire ? false : name === focus || !wire;
 			}
 	}
 	tool.addEventListener("dragging-changed", (e) => {
@@ -321,8 +361,9 @@ export function viewport(
 	});
 	resize.observe(canvas);
 	let id = 0;
+	let suspended = false;
 	function schedule() {
-		if (id) return;
+		if (id || suspended) return;
 		id = requestAnimationFrame(() => {
 			id = 0;
 			orbit.update();
@@ -356,6 +397,7 @@ export function viewport(
 		for (const node of nodes.values())
 			node.traverse((child) => {
 				if (!(child instanceof T.Mesh)) return;
+				showSurface(child, textures);
 				for (const material of [child.material].flat()) {
 					material.wireframe = wire;
 					let original = originalMaterials.get(material);
@@ -377,6 +419,26 @@ export function viewport(
 	}
 	return {
 		frame,
+		framePart() {
+			const part = focus && data?.report.parts[focus];
+			if (!part) return;
+			const extent = Math.max(...part.size, 0.001);
+			const dir = camera.position.clone().sub(orbit.target).normalize();
+			orbit.target.fromArray(center(part));
+			camera.position
+				.copy(orbit.target)
+				.addScaledVector(dir, (extent * 2.65) / Math.min(1, aspect));
+			if (camera === orthographic) orthographic.zoom = (radius * 1.6) / extent;
+			project();
+			orbit.update();
+			schedule();
+		},
+		textures(enabled: boolean) {
+			if (textures === enabled) return;
+			textures = enabled;
+			shade();
+			configure();
+		},
 		cancelGesture,
 		projection(parallel: boolean) {
 			const next = parallel ? orthographic : perspective;
@@ -477,7 +539,7 @@ export function viewport(
 					),
 				);
 			}
-			for (const material of materials) material.dispose();
+			disposeMaterials(materials);
 			overlay = model;
 			overlayId = id;
 			world.add(model);
@@ -487,6 +549,14 @@ export function viewport(
 			if (!on) cancelGesture();
 			interactive = on;
 			tool.enabled = on && mode !== "select" && held !== null;
+		},
+		suspend(on: boolean) {
+			if (on === suspended) return;
+			suspended = on;
+			if (on) {
+				cancelAnimationFrame(id);
+				id = 0;
+			} else schedule();
 		},
 		hide(names: string[]) {
 			hidden = new Set(names);
@@ -615,7 +685,7 @@ export function viewport(
 				previous / radius > 1.6 ||
 				aim.distanceTo(orbit.target) > radius
 			)
-				frame(first ? "iso" : undefined);
+				frame(first ? (data.textures ? "front" : "iso") : undefined);
 			shade();
 			configure();
 			updateShadows();

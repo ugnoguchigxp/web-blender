@@ -1,0 +1,51 @@
+{
+	"version": 1,
+	"glb": "Midnight-r7.glb",
+	"sha256": "7e281bd255993297518a0e0319c4b37cc21e160804be2d957963a430a31eda3b",
+	"sourceRevision": 7,
+	"clip": "Scene",
+	"focus": [0.003, 0.26, 0.005],
+	"inputs": [
+		{
+			"id": "ParamAngleX",
+			"label": "顔の左右",
+			"range": [-30, 30],
+			"default": 0,
+			"targets": [
+				{
+					"node": 142,
+					"name": "Neck_JNT",
+					"axis": "Y",
+					"degrees": [-1.5, 1.5]
+				},
+				{
+					"node": 143,
+					"name": "Head_JNT",
+					"axis": "Y",
+					"degrees": [-1.5, 1.5]
+				}
+			]
+		},
+		{
+			"id": "LidLower",
+			"label": "両上まぶたの下げ幅",
+			"range": [0, 1],
+			"default": 0,
+			"dropMm": 0.34999847412109375,
+			"targets": [
+				{
+					"node": 64,
+					"name": "Lashes",
+					"morph": 0,
+					"targetName": "LidLower"
+				},
+				{
+					"node": 132,
+					"name": "UpperLid",
+					"morph": 0,
+					"targetName": "LidLower"
+				}
+			]
+		}
+	]
+}

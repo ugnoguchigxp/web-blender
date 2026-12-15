@@ -9,6 +9,7 @@ import { eq } from "drizzle-orm";
 import { createApp } from "../api/app/hono";
 import { createDbRuntime, schema } from "../api/db";
 import { runSqliteMigrations } from "../api/db/migrate-sqlite";
+import { read3mf, sha } from "../api/modules/print/formats";
 import type { Assistant } from "../api/modules/scene/assistant";
 import { candidateStore } from "../api/modules/scene/candidates";
 import { emptyDesign } from "../api/modules/scene/design";
@@ -21,6 +22,7 @@ import {
 	candidateHash,
 	proposal as proposalSchema,
 } from "../shared/schemas/candidate";
+import type { PrintRun, PrintSelection } from "../shared/schemas/print";
 import { type Change, type Checks, partId } from "../shared/schemas/scene";
 
 setDefaultTimeout(30000);
@@ -43,6 +45,7 @@ async function setup(assistant?: Assistant) {
 		assistant,
 	);
 	close.push(() => scene.candidates.close());
+	close.push(() => scene.printing.close());
 	const { origin } = localAddress();
 	const app = createApp(scene, origin);
 	const post = (path: string, body: unknown) =>
@@ -82,6 +85,8 @@ async function setup(assistant?: Assistant) {
 			return r.structuredContent as {
 				candidate: Candidate;
 				requestId: string;
+				run: PrintRun;
+				reviewUrl: string;
 				saved?: { verified: boolean; glbHash: string; revision: number };
 				projects: { id: number; resumeUrl: string }[];
 				source?: string;
@@ -106,6 +111,7 @@ async function setup(assistant?: Assistant) {
 		});
 	return {
 		scene,
+		get: (path: string) => app.request(`${origin}/api/${path}`),
 		post,
 		connect,
 		settle,
@@ -120,6 +126,158 @@ const proposal = (change: unknown) => ({
 	id: uuid(),
 	baseRevision: 1,
 	selectedId: null,
+});
+
+test("external checkpoints arrive before a proposal, are scoped and do not consume an attempt", async () => {
+	const { scene, call, get, settle, edit, post } = await setup();
+	const initial = scene.read();
+	const versions: number[] = [];
+	const off = scene.subscribe((s) => versions.push(s.activityVersion ?? 0));
+	const req = {
+		id: uuid(),
+		baseRevision: 1,
+		mode: "new",
+		prompt: "private description",
+	};
+	const { requestId } = await call("request_prepare", req);
+	await call("request_prepare", req);
+	expect(scene.activity().events.map((e) => e.event.phase)).toEqual([
+		"registered",
+	]);
+	const update = {
+		requestId,
+		baseRevision: 1,
+		message: "背板と台座の寸法を調整中",
+	};
+	await call("request_progress", update);
+	await call("request_progress", update);
+	expect((await (await get("activity")).json()).events).toHaveLength(2);
+	expect(new Set(versions).size).toBe(3);
+	off();
+	expect(scene.read()).toEqual(initial);
+	expect(scene.listCandidates()).toHaveLength(0);
+	expect((await get("activity?sceneId=other")).status).toBe(409);
+	expect(
+		(await post("activity", { ...update, message: "x".repeat(161) })).status,
+	).toBe(400);
+	await expect(
+		call("request_progress", { ...update, requestId: uuid() }),
+	).rejects.toThrow();
+	const input = { ...proposal(create), requestId };
+	await call("candidate_create", input);
+	const c = await settle(input.id);
+	expect(c.attempts).toBe(1);
+	expect(c.status).toBe("ready");
+	await expect(call("request_progress", update)).rejects.toThrow();
+	expect(scene.activity().events.map((x) => x.event.phase)).toEqual([
+		"ready",
+		"measured",
+		"checking",
+		"building",
+		"received",
+		"reported",
+		"registered",
+	]);
+	const serialized = JSON.stringify(scene.activity());
+	expect(serialized).not.toContain("private description");
+	expect(serialized).not.toContain("units(");
+	await scene.adopt(c.id, candidateHash.parse(c.hash));
+	expect(scene.activity().events[0]?.event).toMatchObject({
+		phase: "saved",
+		revision: 2,
+	});
+	expect(scene.activity().events.at(-1)?.event.phase).toBe("registered");
+	await edit({ type: "openProject", projectId: 1, revision: 1 });
+	expect(scene.activity().events).toHaveLength(0);
+	expect(
+		(await post("activity", { baseRevision: 1, message: "遅延" })).status,
+	).toBe(409);
+});
+
+test("the in-flight preview is pinned to a measured attempt and vanishes on cancellation", async () => {
+	const reviewing = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const { scene, get, post } = await setup({
+		model: "review-fixture",
+		async plan() {
+			return { assumptions: [], amendments: [], requirements: [], roles: {} };
+		},
+		async suggest() {
+			return { change: { ...create, type: "createProject" }, expectations: [] };
+		},
+		async review() {
+			reviewing.resolve();
+			await release.promise;
+			return { passed: true, summary: "ok" };
+		},
+	});
+	const id = uuid();
+	try {
+		await post("assistant", {
+			id,
+			baseRevision: 1,
+			selectedId: null,
+			selectedOnly: false,
+			newProject: true,
+			prompt: "private user content",
+		});
+		await reviewing.promise;
+		const during = scene.activity();
+		expect(during.active).toEqual([`candidate-${id}`]);
+		expect(during.events.map((e) => e.event.phase)).toEqual([
+			"reviewing",
+			"measured",
+			"checking",
+			"building",
+			"designing",
+			"planning",
+			"received",
+		]);
+		expect(during.events[1]?.event).toMatchObject({ attempt: 1, parts: 3 });
+		expect(scene.candidates.get(id).hash).toBeNull();
+		const path = `candidates/${id}/preview`;
+		const preview = await get(`${path}/1`);
+		expect(preview.status).toBe(200);
+		expect(
+			Buffer.from(await preview.arrayBuffer()).toString("ascii", 1, 4),
+		).toBe("PNG");
+		expect((await get(`${path}/2`)).status).toBe(404);
+		await scene.candidates.end(id, "cancelled");
+		expect((await get(`${path}/1`)).status).toBe(404);
+	} finally {
+		release.resolve();
+	}
+	await scene.candidates.close();
+	expect(scene.activity().events[0]?.event.phase).toBe("cancelled");
+	expect(scene.read().revision).toBe(1);
+});
+
+test("CLI edits report real geometry and failed edits leave a terminal record", async () => {
+	const { scene, post } = await setup();
+	const change = { type: "params", values: { wall: 4 } };
+	await post("activity", { baseRevision: 1, message: "壁厚を調整" });
+	expect(
+		(await post("edit", { baseRevision: 1, actor: "cli", change })).status,
+	).toBe(200);
+	expect(scene.activity().events.map((e) => e.event.phase)).toEqual([
+		"saved",
+		"measured",
+		"checking",
+		"building",
+		"reported",
+	]);
+	expect(
+		(
+			await post("edit", {
+				baseRevision: 2,
+				actor: "cli",
+				change: { type: "replace", source: "invalid_code()" },
+			})
+		).status,
+	).toBe(422);
+	expect(scene.activity().events[0]?.event.phase).toBe("failed");
+	expect(scene.activity().active).toEqual([]);
+	expect(scene.read().revision).toBe(2);
 });
 
 test("MCP request retries accept reordered role keys and reject changed roles", async () => {
@@ -840,6 +998,17 @@ test("assistant freezes the brief once, inspects the candidate and repairs from 
 	expect(item.status).toBe("ready");
 	expect(item.attempts).toBe(3);
 	expect([plans, attempts, reviews]).toEqual([1, 3, 2]);
+	const steps = scene
+		.activity()
+		.events.map((e) => e.event)
+		.reverse();
+	expect(
+		steps.filter((e) => e.phase === "retrying").map((e) => e.attempt),
+	).toEqual([1, 2]);
+	expect(
+		steps.filter((e) => e.phase === "measured").map((e) => e.failed),
+	).toEqual([1, 0, 0]);
+	expect(steps.at(-1)?.phase).toBe("ready");
 	expect(item.report?.checks[0]?.passed).toBe(true);
 	expect(scene.read().revision).toBe(1);
 });
@@ -935,4 +1104,321 @@ test("new requests reject stale works and cannot expand their stored scope", asy
 		scene.adopt(input.id, candidateHash.parse(candidate.hash)),
 	).rejects.toThrow();
 	expect(scene.read()).toEqual(newer);
+});
+
+const tShape =
+	'units("mm")\nbody = box(8,10,20,z0=0) | add(box(40,10,4,z0=20))\n';
+const single = {
+	unitMode: "single",
+	orientation: { mode: "fixed", rotation: [0, 0, 0, 1] },
+};
+test("print_check pins a saved version, cancels, resumes and verifies exact downloads without creating a revision", async () => {
+	const { scene, call, get, post, connect, edit } = await setup();
+	const first = scene.saved(1);
+	const pin = `?sceneId=${scene.sceneId}`;
+	const input = {
+		runId: uuid(),
+		revision: 1,
+		projectId: first.projectId,
+		glbHash: first.glbHash,
+		print: { profileId: "fdm" },
+	};
+	expect((await post("print-runs", input)).status).toBe(400);
+	expect((await post("print-runs?sceneId=other", input)).status).toBe(409);
+	expect(
+		(await post(`print-runs${pin}`, { ...input, glbHash: "a".repeat(64) }))
+			.status,
+	).toBe(409);
+	const head = await call("print_check", input);
+	expect(head.run.status).toBe("running");
+	expect(head.reviewUrl).toContain(input.runId);
+	expect((await call("print_check", input)).run.runId).toBe(input.runId);
+	expect(
+		(await post(`print-runs${pin}`, { ...input, print: single })).status,
+	).toBe(409);
+	expect((await call("print_cancel", { runId: input.runId })).run.status).toBe(
+		"cancelled",
+	);
+	const runId = uuid();
+	await call("print_check", { ...input, runId });
+	await edit({ type: "createProject", title: "T", source: tShape });
+	const resumed = await connect();
+	let run: PrintRun;
+	do {
+		await Bun.sleep(50);
+		run = (await resumed.call("print_read", { runId })).run;
+	} while (run.status === "running");
+	expect(run.status).toBe("completed");
+	expect(run.revision).toBe(1);
+	expect(run.report?.glbHash).toBe(first.glbHash);
+	const select = (body: unknown) =>
+		post(`print-runs/${runId}/select${pin}`, body);
+	expect((await select({ hash: "a".repeat(64), poses: ["+Z"] })).status).toBe(
+		409,
+	);
+	expect((await select({ hash: run.hash, poses: ["+Z", "-Z"] })).status).toBe(
+		400,
+	);
+	const body = { hash: run.hash, poses: ["+Z"] };
+	const response = await select(body);
+	expect(response.status).toBe(200);
+	const selection: PrintSelection = await response.json();
+	expect(await (await select(body)).json()).toEqual(selection);
+	expect(selection.files).toHaveLength(3);
+	for (const file of selection.files) {
+		const path = `print/${runId}/${selection.layoutId}/${file.id}${pin}`;
+		const data = new Uint8Array(
+			await (await get(`revisions/1/${path}`)).arrayBuffer(),
+		);
+		expect(sha(data)).toBe(file.sha256);
+		if (file.id.endsWith("3mf"))
+			expect([...read3mf(data).keys()]).toEqual(["tray"]);
+		if (file.id.endsWith("json"))
+			expect(JSON.parse(new TextDecoder().decode(data))).toMatchObject({
+				glbHash: first.glbHash,
+				layoutId: selection.layoutId,
+				units: [{ count: 1, name: "tray", pose: { poseId: "+Z" } }],
+			});
+		expect((await get(`revisions/2/${path}`)).status).toBe(404);
+	}
+	expect(scene.saved(1)).toEqual(first);
+	expect(scene.read().revision).toBe(2);
+	expect((await call("print_read", { runId })).run.selections).toHaveLength(1);
+});
+test("fixed assistant receives measured print feedback and preserves required dimensions when choosing the best attempt", async () => {
+	const feedback: unknown[] = [];
+	const { post, settle, scene } = await setup({
+		model: "fixed",
+		plan: async () => ({
+			roles: {},
+			assumptions: [],
+			requirements: [
+				{
+					quote: "幅40",
+					check: {
+						kind: "span",
+						part: "body",
+						axis: "x",
+						mm: 40,
+						toleranceMm: 0.01,
+					},
+				},
+			],
+			amendments: [],
+		}),
+		suggest: async (input) => {
+			feedback.push(input.feedback);
+			const text =
+				feedback.length === 1
+					? tShape
+					: feedback.length === 2
+						? tShape.replace("8,10,20", "24,10,20")
+						: 'units("mm")\nbody = box(16,10,20,z0=0)\n';
+			return {
+				change: { type: "createProject", source: text, title: "幅を固定" },
+				expectations: [],
+			};
+		},
+	});
+	const id = uuid();
+	const r = await post("assistant", {
+		id,
+		newProject: true,
+		baseRevision: 1,
+		prompt: "幅40で印刷",
+		selectedId: null,
+		selectedOnly: false,
+		print: single,
+	});
+	expect(r.ok).toBe(true);
+	const candidate = await settle(id);
+	expect(candidate.status).toBe("ready");
+	expect(feedback).toHaveLength(3);
+	expect(feedback[1]).toMatchObject({
+		print: { units: [{ poses: [{ peakRiskAreaMm2: 316 }] }] },
+	});
+	expect(
+		candidate.report?.print?.attempts?.map((a) => [a.goalsMet, a.peakMm2]),
+	).toEqual([
+		[true, 316],
+		[true, 156],
+		[false, 0],
+	]);
+	expect(candidate.report?.parts.body?.size[0]).toBe(40);
+	expect(
+		candidate.report?.print?.units[0]?.poses[0]?.peakRiskAreaMm2,
+	).toBeCloseTo(156, 2);
+	expect(scene.read().revision).toBe(1);
+});
+test("external print brief blocks unverified zero, inherits a fixed orientation and commits one inspected revision on confirmation", async () => {
+	const { call, settle, scene, connect, post } = await setup();
+	const prompt = "幅40、印刷時の向きは固定";
+	const request = {
+		id: uuid(),
+		mode: "new",
+		prompt,
+		baseRevision: 1,
+		print: { ...single, basis: { kind: "prompt", quote: "向きは固定" } },
+	};
+	expect(
+		(
+			await post("requests", {
+				...request,
+				id: uuid(),
+				print: { basis: { kind: "prompt", quote: "他の依頼" } },
+			})
+		).status,
+	).toBe(400);
+	async function draft(input: unknown) {
+		const req = await call("request_prepare", input as Record<string, unknown>);
+		const change = { type: "createProject", title: "T", source: tShape };
+		const params = { ...proposal(change), requestId: req.requestId };
+		await call("candidate_create", params);
+		return settle(params.id);
+	}
+	const invalid = await draft({
+		...request,
+		id: uuid(),
+		prompt: `${prompt}、ゼロ必須`,
+		print: { ...request.print, objective: "requireZero" },
+	});
+	expect(invalid.status).toBe("invalid");
+	expect(invalid.report?.print?.verdict).toBe("unknown");
+	expect(
+		(await post(`candidates/${invalid.id}/adopt`, { hash: invalid.hash }))
+			.status,
+	).toBe(422);
+	const first = await draft(request);
+	expect(first.status).toBe("ready");
+	const follow = await call("request_prepare", {
+		id: uuid(),
+		mode: "edit",
+		parent: { id: first.id, hash: first.hash },
+		prompt: "色を変える",
+		baseRevision: 1,
+	});
+	const child = {
+		...proposal({ type: "color", part: "body", hex: "#00bbff" }),
+		requestId: follow.requestId,
+	};
+	await call("candidate_create", child);
+	const candidate = await settle(child.id);
+	expect(candidate.status).toBe("ready");
+	expect(candidate.report?.print?.units[0]?.poses).toHaveLength(1);
+	const accepted = await connect(true);
+	const key = { id: child.id, hash: candidate.hash };
+	expect(scene.read().revision).toBe(1);
+	await accepted.call("candidate_confirm", key);
+	expect(scene.read().revision).toBe(2);
+	expect(scene.read().report.print).toEqual(candidate.report?.print);
+	const runId = candidate.report?.print?.runId;
+	const run = (await call("print_read", { runId })).run;
+	expect(run.revision).toBe(2);
+	expect(run.report).toEqual(candidate.report?.print);
+	expect(
+		(await post(`candidates/${child.id}/adopt`, { hash: key.hash })).ok,
+	).toBe(true);
+	expect(scene.read().revision).toBe(2);
+	const picked = await scene.printing.select(run.runId, {
+		hash: run.hash ?? "",
+		poses: ["fixed"],
+	});
+	expect(picked.files).toHaveLength(3);
+});
+
+test("a saved print run recovers from interruption, rejects provisional multi-part export and retains alternative placements", async () => {
+	const { scene, call, db, edit } = await setup();
+	const stopped = uuid();
+	await db.write.execute((w) =>
+		w
+			.insert(schema.printRuns)
+			.values({
+				id: stopped,
+				revision: 1,
+				createdAt: Date.now(),
+				status: "running",
+				signature: "test",
+			})
+			.run(),
+	);
+	await scene.printing.recover();
+	expect(scene.printing.get(stopped).status).toBe("failed");
+	await edit({
+		type: "createProject",
+		title: "部品",
+		source: `${tShape}other = box(3,3,3,z0=0) | move(30,0,0)\n`,
+	});
+	const original = scene.saved(2);
+	async function start(print: object) {
+		const runId = uuid();
+		await call("print_check", {
+			runId,
+			revision: 2,
+			glbHash: original.glbHash,
+			projectId: original.projectId,
+			print,
+		});
+		for (let i = 0; i < 500; i++) {
+			const r = scene.printing.get(runId);
+			if (r.status === "completed" && r.hash) return { runId, hash: r.hash };
+			if (r.error) throw Error(r.error);
+			await Bun.sleep(15);
+		}
+		throw Error("missing inspection");
+	}
+	const provisional = await start({});
+	await expect(
+		scene.printing.select(provisional.runId, {
+			hash: provisional.hash,
+			poses: ["-Z", "+Z"],
+		}),
+	).rejects.toThrow("印刷単位");
+	const { runId, hash } = await start({ unitMode: "separate" });
+	for (const direction of ["+Z", "-Z"] as const) {
+		const record = await scene.printing.select(runId, {
+			hash,
+			poses: [direction, "+Z"],
+		});
+		const manifest = scene.printing.file(
+			2,
+			runId,
+			record.layoutId,
+			"print.json",
+		);
+		const data = JSON.parse(Buffer.from(manifest.bytes).toString());
+		expect(data.verdict).toBe(direction === "+Z" ? "warning" : "clear");
+		expect(data.units).toHaveLength(2);
+		expect(data.files).toHaveLength(4);
+	}
+	expect(scene.printing.get(runId).selections).toHaveLength(2);
+	expect(scene.saved(2)).toEqual(original);
+});
+test("registered print conditions cannot be bypassed by splitting a protected existing part", async () => {
+	const { scene, settle, call } = await setup();
+	const req = await call("request_prepare", {
+		id: uuid(),
+		baseRevision: 1,
+		projectId: scene.read().projectId,
+		mode: "edit",
+		prompt: "分割せずに印刷",
+		print: {
+			unitMode: "separate",
+			basis: { kind: "prompt", quote: "分割せずに印刷" },
+		},
+	});
+	const input = {
+		...proposal({
+			type: "replace",
+			source:
+				'units("mm")\ntray = box(20,20,4,z0=0)\nsecond = box(20,20,4,z0=0) | move(30,0,0)\n',
+		}),
+		requestId: req.requestId,
+	};
+	await call("candidate_create", input);
+	const draft = await settle(input.id);
+	expect(draft.status).toBe("invalid");
+	expect(draft.report?.print?.blockers).toContain(
+		"部品の分割が許可されていません",
+	);
+	expect(scene.read().revision).toBe(1);
 });

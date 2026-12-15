@@ -1,4 +1,5 @@
 import type { Brief, ModelingRequest } from "../../../shared/schemas/candidate";
+import type { PrintOptions } from "../../../shared/schemas/print";
 import { type Design, mapCheck, nameFor, resolvePart } from "./design";
 import { parameters, StudioError } from "./document";
 
@@ -20,6 +21,29 @@ export function bindBrief(brief: Brief, ids: Design["partIds"]): Brief {
 	};
 	return {
 		...brief,
+		...(brief.print
+			? {
+					print: {
+						...brief.print,
+						orientation:
+							brief.print.orientation.mode === "fixed" &&
+							brief.print.orientation.byPart
+								? {
+										...brief.print.orientation,
+										byPart: Object.fromEntries(
+											Object.entries(brief.print.orientation.byPart).map(
+												([ref, rotation]) => [bind(ref), rotation],
+											),
+										),
+									}
+								: brief.print.orientation,
+						protectedFaces: brief.print.protectedFaces.map((face) => ({
+							...face,
+							part: bind(face.part),
+						})),
+					},
+				}
+			: {}),
 		roles: Object.fromEntries(
 			Object.entries(brief.roles).map(([key, role]) => [bind(key), role]),
 		),
@@ -30,7 +54,11 @@ export function bindBrief(brief: Brief, ids: Design["partIds"]): Brief {
 	};
 }
 
-export function buildBrief(input: ModelingRequest, design: Design): Brief {
+export function buildBrief(
+	input: ModelingRequest,
+	design: Design,
+	ui?: PrintOptions,
+): Brief {
 	const { amendments, requirements, scope, ...data } = input;
 	const fresh = input.mode === "new";
 	if (fresh && (scope || input.parent || input.projectId))
@@ -39,6 +67,14 @@ export function buildBrief(input: ModelingRequest, design: Design): Brief {
 			409,
 		);
 	const previous = fresh ? undefined : design.brief;
+	if (input.print && !input.prompt.includes(input.print.basis.quote))
+		throw new StudioError(
+			"印刷条件の根拠を今回の依頼から引用してください",
+			400,
+		);
+	const print: Brief["print"] = ui
+		? { ...ui, basis: { kind: "ui" } }
+		: (input.print ?? previous?.print);
 	const inherited = previous?.requirements ?? [];
 	const changes: Brief["changes"] = [];
 	const seen = new Set<number>();
@@ -69,6 +105,10 @@ export function buildBrief(input: ModelingRequest, design: Design): Brief {
 	if (goals.length > 32) throw new StudioError("必須条件は32件までです", 400);
 	const brief: Brief = {
 		...data,
+		...(print ? { print } : {}),
+		...((ui || input.print) && previous?.print
+			? { previousPrint: previous.print }
+			: {}),
 		requirements: goals,
 		changes,
 		scope: scope?.map(

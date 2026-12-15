@@ -182,11 +182,13 @@ export function useScene() {
 					baseRevision,
 					actor: "web",
 					scope:
-						change.type === "boolean"
-							? [change.part, change.tool]
-							: "part" in change
-								? [change.part]
-								: undefined,
+						change.type === "texture"
+							? change.bindings.map((b) => b.part)
+							: change.type === "boolean"
+								? [change.part, change.tool]
+								: "part" in change
+									? [change.part]
+									: undefined,
 				});
 				accept(updated);
 				if ("part" in change || change.type === "add")
@@ -227,6 +229,7 @@ export function useScene() {
 		saving,
 		behind,
 		candidateVersion: signal?.candidateVersion,
+		activityVersion: signal?.activityVersion,
 		libraryVersion,
 		refresh,
 		accept,

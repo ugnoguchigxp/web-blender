@@ -60,8 +60,12 @@ test("MCP validates tool outputs, pins scope, reads bytes, forwards cancel and e
 			"candidate_cancel",
 			"candidate_create",
 			"candidate_read",
+			"print_cancel",
+			"print_check",
+			"print_read",
 			"project_list",
 			"request_prepare",
+			"request_progress",
 			"scene_read",
 		]);
 		expect(tools.every((t) => t.outputSchema)).toBe(true);

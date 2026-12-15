@@ -6,6 +6,9 @@ import type {
 } from "../../shared/schemas/candidate";
 import type { Report, Scene, Vec } from "../../shared/schemas/scene";
 import { DraftComparison, PartGuide } from "./DraftComparison";
+import { PrintPanel } from "./PrintPanel";
+import { CandidatePrint } from "./PrintResults";
+import { PrintSettings, readPrint } from "./PrintSettings";
 import { initialCandidate, pinned } from "./sceneLink";
 import { api } from "./useScene";
 
@@ -28,6 +31,12 @@ function preferredCandidate(rows: CandidateSummary[], revision: number) {
 }
 
 function checkDescription({ expected, actual }: Report["checks"][number]) {
+	if (expected.kind === "span")
+		return [
+			`${expected.part} の ${expected.axis.toUpperCase()} 寸法`,
+			actual === null ? "未計測" : `${actual} mm`,
+			`${expected.mm} mm`,
+		];
 	if (expected.kind === "contact") {
 		return [
 			`${expected.a} ↔ ${expected.b}`,
@@ -80,6 +89,7 @@ function checkDescription({ expected, actual }: Report["checks"][number]) {
 }
 
 export function CandidatePanel({
+	jump,
 	focused,
 	scene,
 	version,
@@ -89,6 +99,7 @@ export function CandidatePanel({
 	context,
 }: {
 	scene: Scene;
+	jump?: { id: string };
 	focused: boolean;
 	version: number | undefined;
 	busy: boolean;
@@ -97,7 +108,7 @@ export function CandidatePanel({
 	context: () => { view?: { position: Vec; target: Vec }; image?: string };
 }) {
 	const [rows, setRows] = useState<CandidateSummary[]>([]);
-	const [requestedId, setRequestedId] = useState(initialCandidate);
+	const [requestedId, setRequestedId] = useState(jump?.id ?? initialCandidate);
 	const [detail, setDetail] = useState<Candidate | null>(null);
 	const [overlay, setOverlay] = useState(true);
 	const [sending, setSending] = useState(false);
@@ -105,6 +116,8 @@ export function CandidatePanel({
 	const [refresh, setRefresh] = useState(0);
 	const [model, setModel] = useState<string | null | undefined>(undefined);
 	const [prompt, setPrompt] = useState("");
+	const [printing, showPrint] = useState<number>();
+	const [requestPrint, enablePrint] = useState(false);
 	const [target, setTarget] = useState<"saved" | "new" | "draft">("saved");
 	const [scopeOverride, setScopeOverride] = useState<{
 		part: string | null;
@@ -118,6 +131,12 @@ export function CandidatePanel({
 	const [elapsed, setElapsed] = useState(0);
 	const revision = scene.revision;
 	const id = requestedId ?? preferredCandidate(rows, revision);
+	useEffect(() => {
+		if (!jump) return;
+		setRequestedId(jump.id);
+		setTarget("saved");
+		setError("");
+	}, [jump]);
 	useEffect(() => {
 		const controller = new AbortController();
 		void api<{ model: string | null }>(
@@ -235,6 +254,7 @@ export function CandidatePanel({
 				id: crypto.randomUUID(),
 				baseRevision: scene.revision,
 				prompt,
+				print: requestPrint ? readPrint(event.currentTarget) : undefined,
 				selectedId,
 				selectedOnly: !!selectedId && !wholeScene,
 				...(target === "saved" ? context() : {}),
@@ -244,6 +264,7 @@ export function CandidatePanel({
 			setRequestedId(result.id);
 			setTarget("draft");
 			setPrompt("");
+			enablePrint(false);
 		} catch (e) {
 			setError(e instanceof Error ? e.message : "依頼を送信できません");
 		} finally {
@@ -289,6 +310,14 @@ export function CandidatePanel({
 			<h2>
 				<GitCompareArrows size={15} /> AI と変更候補
 			</h2>
+			{Object.keys(scene.report.parts).length > 0 && (
+				<button type="button" onClick={() => showPrint(revision)}>
+					保存版 r{revision} の 3D プリント
+				</button>
+			)}
+			{printing && (
+				<PrintPanel revision={printing} close={() => showPrint(undefined)} />
+			)}
 			{model === null && (
 				<section className="empty">
 					この画面からの AI 依頼は未設定です。Eumenes・MCP・CLI
@@ -320,6 +349,15 @@ export function CandidatePanel({
 							onChange={(e) => setPrompt(e.target.value)}
 							required
 						/>
+						<label>
+							<input
+								type="checkbox"
+								checked={requestPrint}
+								onChange={(e) => enablePrint(e.target.checked)}
+							/>{" "}
+							3D プリント条件を指定
+						</label>
+						{requestPrint && <PrintSettings assistant />}
 						{target === "saved" && scene.selected && (
 							<label className="propertyControl">
 								<span>
@@ -407,6 +445,13 @@ export function CandidatePanel({
 						{item.adoptedRevision ? ` · 採用 r${item.adoptedRevision}` : ""}
 					</p>
 					{item.error && <p className="warn">{item.error}</p>}
+					{item.report?.print && (
+						<CandidatePrint
+							key={item.id}
+							id={item.id}
+							report={item.report.print}
+						/>
+					)}
 					{item.question && (
 						<>
 							<p>{item.question}</p>

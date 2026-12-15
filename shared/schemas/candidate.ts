@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { type PrintOptions, printIntent, printOptions } from "./print";
 import {
 	edit,
 	expectations,
@@ -24,6 +25,7 @@ const view = z.strictObject({ position: cameraPoint, target: cameraPoint });
 const quote = z.string().trim().min(1).max(500);
 const requirement = z.strictObject({ quote, check: expectations.element });
 export const intent = z.strictObject({
+	print: printIntent.optional(),
 	scope: z.array(partRef).min(1).max(256).optional(),
 	requirements: z.array(requirement).max(32).default([]),
 	amendments: z
@@ -49,7 +51,11 @@ export const modelingRequest = intent.extend({
 	view: view.optional(),
 });
 export type ModelingRequest = z.infer<typeof modelingRequest>;
-export type Brief = Omit<ModelingRequest, "amendments"> & {
+export type Brief = Omit<ModelingRequest, "amendments" | "print"> & {
+	print?:
+		| NonNullable<ModelingRequest["print"]>
+		| (PrintOptions & { basis: { kind: "ui" } });
+	previousPrint?: Brief["print"];
 	changes: Array<
 		ModelingRequest["amendments"][number] & {
 			previous: z.infer<typeof requirement>;
@@ -64,6 +70,7 @@ export type EditingContext = {
 };
 export type Review = { passed: boolean; summary: string };
 export const assistantRequest = z.strictObject({
+	print: printOptions.optional(),
 	id: candidateId,
 	baseRevision: z.int().positive(),
 	parent: parent.optional(),

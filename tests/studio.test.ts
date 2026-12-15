@@ -24,7 +24,7 @@ async function setup(assistant?: Assistant) {
 	const dir = await mkdtemp(join(tmpdir(), "wb-test-"));
 	cleanup.push(() => rm(dir, { recursive: true, force: true }));
 	const env = { databaseUrl: join(dir, "test.sqlite") };
-	expect((await runSqliteMigrations(env)).applied).toBe(6);
+	expect((await runSqliteMigrations(env)).applied).toBe(9);
 	expect((await runSqliteMigrations(env)).applied).toBe(0);
 	const db = createDbRuntime(env);
 	cleanup.push(() => db.close());
@@ -219,7 +219,7 @@ test("migrations can start concurrently without applying a file twice", async ()
 		runSqliteMigrations(env),
 	]);
 	expect(results.map((r) => r.applied).reduce((total, r) => total + r, 0)).toBe(
-		6,
+		9,
 	);
 });
 
@@ -501,7 +501,7 @@ test("migration backfills IDs and keeps existing model files byte-for-byte", asy
 	} finally {
 		legacy.close();
 	}
-	expect((await runSqliteMigrations(env)).applied).toBe(5);
+	expect((await runSqliteMigrations(env)).applied).toBe(8);
 	const db = createDbRuntime(env);
 	cleanup.push(() => db.close());
 	const scene = await studio(db.client, initial);
@@ -1121,4 +1121,129 @@ test("a project history continues beyond the most recent fifty revisions", async
 			.history(1, recent.at(-1)?.revision)
 			.map((item) => item.revision),
 	).toEqual([2, 1]);
+});
+test("texture assets are pinned, validated, embedded and restored by stable part ID", async () => {
+	const { scene, app, post, env } = await setup();
+	const pin = `?sceneId=${scene.sceneId}`;
+	const bytes = Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+		"base64",
+	);
+	const put = (body: Buffer, suffix = pin, kind = "png") =>
+		app.request(`/api/textures/${kind}${suffix}`, {
+			method: "PUT",
+			headers: {
+				"content-type":
+					kind === "png" ? "image/png" : "application/octet-stream",
+			},
+			body: new Uint8Array(body),
+		});
+	expect((await put(bytes, "")).status).toBe(400);
+	expect((await put(bytes, "?sceneId=invalid")).status).toBe(409);
+	expect((await put(bytes.subarray(0, 34))).status).toBe(400);
+	expect((await put(Buffer.from("not a png"))).status).toBe(400);
+	const first = await put(bytes);
+	expect(first.status).toBe(200);
+	const { hash } = await first.json();
+	expect((await (await put(bytes)).json()).hash).toBe(hash);
+	expect(
+		Buffer.from(
+			await (await app.request(`/api/textures/${hash}${pin}`)).arrayBuffer(),
+		),
+	).toEqual(bytes);
+	const orig = scene.read();
+	const initialFile = scene.file(1, "glb");
+	const texture = {
+		name: "fabric",
+		baseColor: hash,
+		normal: hash,
+		roughnessMap: hash,
+		projection: "front",
+		normalScale: 0.3,
+		roughness: 0.8,
+		repeat: 3,
+	};
+	const change = {
+		type: "texture",
+		bindings: [
+			{ part: "base", texture },
+			{ part: "lip", texture },
+		],
+	};
+	const apply = (baseRevision: number, op: unknown, scope?: string[]) =>
+		post("edit", { baseRevision, actor: "web", change: op, scope });
+	expect((await apply(1, change, ["lip"])).status).toBe(422);
+	expect((await apply(1, change)).status).toBe(200);
+	expect((await apply(1, change)).status).toBe(409);
+	const next = scene.read();
+	expect(next.sourceHash).toBe(orig.sourceHash);
+	expect(next.differences.map((d) => d.fields)).toEqual([
+		["material"],
+		["material"],
+	]);
+	const file = scene.file(2, "glb");
+	const model = JSON.parse(
+		file.toString("utf8", 20, 20 + file.readUInt32LE(12)),
+	);
+	expect(model.images).toHaveLength(1);
+	expect(file.includes(bytes)).toBe(true);
+	expect(scene.file(1, "glb")).toEqual(initialFile);
+	expect(
+		(await apply(2, { type: "rename", part: "lip", name: "frontLip" }, ["lip"]))
+			.status,
+	).toBe(200);
+	const id = orig.partIds.lip ?? "";
+	expect(scene.read().partIds.frontLip).toBe(id);
+	expect(scene.read().textures?.[id]?.baseColor).toBe(hash);
+	expect(
+		(
+			await apply(
+				3,
+				{ type: "texture", bindings: [{ part: id, texture: null }] },
+				[id],
+			)
+		).status,
+	).toBe(200);
+	expect(scene.read().textures?.[id]).toBeUndefined();
+	expect((await apply(4, { type: "undo" })).status).toBe(200);
+	const another = createDbRuntime(env);
+	try {
+		const reopened = await studio(another.client, initial);
+		expect(reopened.read().textures?.[id]?.baseColor).toBe(hash);
+		expect(reopened.file(5, "glb").includes(bytes)).toBe(true);
+	} finally {
+		await another.close();
+	}
+	expect((await apply(5, { type: "new" })).status).toBe(200);
+	expect(scene.read().textures).toBeUndefined();
+});
+test("incompatible or missing texture data leaves the revision untouched", async () => {
+	const { scene, post } = await setup();
+	const { hash } = await scene.assets.put("uv", Buffer.alloc(40));
+	for (const texture of [
+		{ baseColor: "a".repeat(64), projection: "front" },
+		{ baseColor: hash, projection: "uv", uv: hash },
+	]) {
+		const result = await post("edit", {
+			actor: "cli",
+			baseRevision: 1,
+			change: {
+				type: "texture",
+				bindings: [
+					{
+						part: "lip",
+						texture: {
+							...texture,
+							name: "sample",
+							normalScale: 1,
+							roughness: 1,
+							repeat: 1,
+						},
+					},
+				],
+			},
+		});
+		expect([404, 422]).toContain(result.status);
+		expect(scene.read().revision).toBe(1);
+	}
 });

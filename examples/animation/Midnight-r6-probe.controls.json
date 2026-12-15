@@ -1,0 +1,32 @@
+{
+	"version": 1,
+	"glb": "Midnight-r6-probe.glb",
+	"sha256": "f76ec30ecedb7d132b309d8e2ca5a8588d45a750d427464a1a147ec4fb73da7d",
+	"focus": [0.003, 0.26, 0.005],
+	"inputs": [
+		{
+			"id": "ParamAngleX",
+			"label": "顔の左右",
+			"range": [-30, 30],
+			"default": 0,
+			"targets": [
+				{ "node": 140, "name": "HeadProbe", "axis": "Y", "degrees": [-3, 3] }
+			]
+		},
+		{
+			"id": "LidLower",
+			"label": "両上まぶたの下げ幅",
+			"range": [0, 1],
+			"default": 0,
+			"dropMm": 0.34999847412109375,
+			"targets": [
+				{
+					"node": 137,
+					"name": "UpperLid",
+					"morph": 0,
+					"targetName": "LidProbe"
+				}
+			]
+		}
+	]
+}

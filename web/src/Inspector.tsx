@@ -19,6 +19,7 @@ import {
 	type Vec,
 } from "../../shared/schemas/scene";
 import { Modeling } from "./Modeling";
+import { TextureField, TextureOverview } from "./TexturePanel";
 
 const colors = [
 	"#516983",
@@ -67,10 +68,12 @@ function Field({
 export function Inspector({
 	scene,
 	edit,
+	select,
 	busy,
 }: {
 	scene: Scene;
 	edit: (op: Change) => void;
+	select: (name: string) => void;
 	busy: boolean;
 }) {
 	const name = scene.selected;
@@ -210,6 +213,9 @@ export function Inspector({
 								</button>
 							</div>
 						)}
+						{partId && (
+							<TextureField scene={scene} part={name} id={partId} edit={edit} />
+						)}
 						{row("中心位置", center(part), "position")}
 						{row("外形寸法", part.size, "size")}
 						<label className="propertyControl sub">
@@ -270,6 +276,7 @@ export function Inspector({
 						部品を選択すると、位置や寸法を編集できます。
 					</section>
 				)}
+				{!name && <TextureOverview scene={scene} select={select} />}
 				{Object.keys(scene.params).length > 0 && (
 					<>
 						<h2>
@@ -387,7 +394,9 @@ export function Inspector({
 							: typeof actual === "number"
 								? expected.kind === "section"
 									? `${actual} ループ`
-									: `${round(actual)}°`
+									: expected.kind === "span"
+										? `${round(actual)} mm`
+										: `${round(actual)}°`
 								: "—";
 						return (
 							<p className="good" key={JSON.stringify([expected, i])}>

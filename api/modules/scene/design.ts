@@ -6,12 +6,14 @@ import type {
 	PartDifference,
 	RotationPivot,
 } from "../../../shared/schemas/scene";
+import type { TextureBindings } from "../../../shared/schemas/texture";
 import { StudioError } from "./document";
 import { type PartMesh, sameShape } from "./mesh";
 
 export type Recipe = { source: string; steps: GeometryChange[] };
 
 export type Design = {
+	textures?: TextureBindings;
 	brief?: Brief;
 	partIds: Record<string, string>;
 	constraints: Checks;

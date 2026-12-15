@@ -6,6 +6,7 @@ import {
 	Check,
 	ChevronDown,
 	ChevronRight,
+	Clapperboard,
 	CodeXml,
 	Cylinder,
 	Download,
@@ -15,6 +16,7 @@ import {
 	GitCompareArrows,
 	Grid3X3,
 	History,
+	Images,
 	Layers3,
 	Maximize,
 	Menu,
@@ -36,6 +38,8 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { Candidate } from "../../shared/schemas/candidate";
 import type { Scene } from "../../shared/schemas/scene";
+import { ActivityBar } from "./ActivityBar";
+import { AnimationMode } from "./AnimationMode";
 import { CandidatePanel } from "./CandidatePanel";
 import { Dialog } from "./Dialog";
 import { Inspector } from "./Inspector";
@@ -71,6 +75,11 @@ import { ProjectLibrary } from "./ProjectLibrary";
 
 function Studio() {
 	const [library, showLibrary] = useState(!!initialProject);
+	const [animation, showAnimation] = useState(
+		() =>
+			!initialProject &&
+			new URLSearchParams(location.search).get("mode") === "animation",
+	);
 	const {
 		scene,
 		error,
@@ -82,6 +91,7 @@ function Studio() {
 		edit,
 		setError,
 		candidateVersion,
+		activityVersion,
 		libraryVersion,
 		focused,
 		refresh,
@@ -101,6 +111,8 @@ function Studio() {
 			: undefined;
 	const [grid, setGrid] = useState(true);
 	const [wire, setWire] = useState(false);
+	const [hiddenTextureRevision, setHiddenTextureRevision] = useState<number>();
+	const textured = hiddenTextureRevision !== scene?.revision;
 	const [parallel, setParallel] = useState(false);
 	const [dimensions, setDimensions] = useState(false);
 	const [translucent, setTranslucent] = useState(false);
@@ -109,6 +121,7 @@ function Studio() {
 	const [menu, setMenu] = useState(false);
 	const [primitiveOpen, setPrimitiveOpen] = useState(false);
 	const [panel, setPanel] = useState(initialCandidate ? "rightOpen" : "");
+	const [jump, setJump] = useState<{ id: string }>();
 	const [candidatesOpen, setCandidatesOpen] = useState(!!initialCandidate);
 	const [candidate, preview] = useState<Candidate | null>(null);
 	const [draft, setDraft] = useState<{
@@ -158,7 +171,7 @@ function Studio() {
 		if (ready) view.current?.hide(hidden ?? []);
 	}, [hidden, ready]);
 	useEffect(() => {
-		if (!ready || !scene || !view.current) return;
+		if (animation || !ready || !scene || !view.current) return;
 		const current = view.current;
 		current.load(scene).catch((e) => {
 			if (current === view.current && current.isCurrent(scene.revision)) {
@@ -166,7 +179,7 @@ function Studio() {
 				setError(`${String(e)}。四面図を表示します。`);
 			}
 		});
-	}, [scene, setError, ready]);
+	}, [animation, scene, setError, ready]);
 	useEffect(() => {
 		if (!ready || !view.current) return;
 		let cancelled = false;
@@ -193,8 +206,10 @@ function Studio() {
 		view.current?.mode(mode);
 		view.current?.grid(grid);
 		view.current?.wire(wire);
-		view.current?.enable(!pending);
-	}, [ready, selected, mode, wire, grid, pending]);
+		view.current?.textures(textured);
+		view.current?.enable(!pending && !animation);
+		view.current?.suspend(animation);
+	}, [ready, selected, mode, wire, grid, pending, textured, animation]);
 	useEffect(() => {
 		if (!ready) return;
 		view.current?.projection(parallel);
@@ -205,7 +220,8 @@ function Studio() {
 	}, [ready, parallel, dimensions, translucent, snap, section]);
 	useEffect(() => {
 		function key(e: KeyboardEvent) {
-			if (library || scriptOpen || restore || primitiveOpen) return;
+			if (animation || library || scriptOpen || restore || primitiveOpen)
+				return;
 			if (e.key === "Escape") {
 				view.current?.cancelGesture();
 				setMenu(false);
@@ -228,7 +244,7 @@ function Studio() {
 		}
 		window.addEventListener("keydown", key);
 		return () => window.removeEventListener("keydown", key);
-	}, [library, scriptOpen, restore, primitiveOpen]);
+	}, [animation, library, scriptOpen, restore, primitiveOpen]);
 	if (!scene)
 		return <main className="splash">{error || "シーンに接続中…"}</main>;
 	const parts = Object.entries(scene.report.parts);
@@ -285,6 +301,18 @@ function Studio() {
 				</span>
 				<button
 					type="button"
+					className="animationEntry"
+					aria-haspopup="dialog"
+					onClick={() => {
+						setMenu(false);
+						showAnimation(true);
+					}}
+				>
+					<Clapperboard size={16} />
+					アニメーション
+				</button>
+				<button
+					type="button"
 					className="codeBtn"
 					onClick={() => openSource(scene)}
 					aria-label="スクリプト"
@@ -306,6 +334,7 @@ function Studio() {
 					aria-label="AI と変更候補"
 					aria-pressed={candidatesOpen}
 					onClick={() => {
+						setJump(undefined);
 						setCandidatesOpen(!candidatesOpen);
 						setPanel(candidatesOpen ? "" : "rightOpen");
 					}}
@@ -521,6 +550,16 @@ function Studio() {
 							<Box size={17} />
 						</button>
 					</nav>
+					<ActivityBar
+						scene={scene}
+						version={activityVersion}
+						live={live}
+						openCandidate={(id) => {
+							setJump({ id });
+							setCandidatesOpen(true);
+							setPanel("rightOpen");
+						}}
+					/>
 					<div className="space">
 						{fatal ? (
 							<img src={pinned(`${url}png`)} alt="シーンの四面図" />
@@ -579,6 +618,32 @@ function Studio() {
 						{!fatal && (
 							<div className="footHint">
 								ドラッグで視点回転　·　右ドラッグで移動　·　ホイールでズーム
+							</div>
+						)}
+						{!fatal && scene.textures && (
+							<div className="textureTools">
+								<button
+									type="button"
+									aria-pressed={textured}
+									title="テクスチャーの表示を切り替え"
+									onClick={() =>
+										setHiddenTextureRevision(
+											textured ? scene.revision : undefined,
+										)
+									}
+								>
+									<Images size={14} />
+									テクスチャー
+								</button>
+								{selected && (
+									<button
+										type="button"
+										onClick={() => view.current?.framePart()}
+									>
+										<Focus size={14} />
+										部品を拡大
+									</button>
+								)}
 							</div>
 						)}
 						{!fatal && (
@@ -672,6 +737,7 @@ function Studio() {
 						focused={focused}
 						scene={scene}
 						version={candidateVersion}
+						jump={jump}
 						busy={pending}
 						preview={preview}
 						adopted={accept}
@@ -681,6 +747,7 @@ function Studio() {
 					<Inspector
 						key={scene.revision}
 						scene={scene}
+						select={(part) => void select(part, scene.revision)}
 						busy={pending}
 						edit={(op) => void edit(op, scene.revision)}
 					/>
@@ -701,6 +768,20 @@ function Studio() {
 				<i />
 				Z-up
 			</footer>
+			{animation && (
+				<AnimationMode
+					project={scene.project}
+					revision={scene.revision}
+					close={() => {
+						showAnimation(false);
+						const url = new URL(location.href);
+						if (url.searchParams.get("mode") === "animation") {
+							url.searchParams.delete("mode");
+							history.replaceState(history.state, "", url);
+						}
+					}}
+				/>
+			)}
 			{primitiveOpen && (
 				<Dialog
 					title="寸法を指定して追加"
