@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 
-
 const sha = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 
 function views(bytes: Buffer) {
