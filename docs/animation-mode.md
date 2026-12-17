@@ -20,6 +20,8 @@
 
 ## AI Maid-san と Midnight の 10 本版
 
+[AI Maid-san V12](../examples/animation/AI-Maid-san-V12.glb) または [Midnight 全身版 r46](../examples/animation/Midnight-r46-Idle.glb) をダウンロードし、「手元の GLB を開く」で選ぶ。どちらも 15 秒の待機ループを含み、テクスチャと操作の対応表を内蔵している。
+
 「モーション」の一覧から、どちらの作品でも同じ位置のボタンで動作を選べる。各ボタンはそのキャラクターの仕草を再生する。
 
 | 左列 | 右列 |
