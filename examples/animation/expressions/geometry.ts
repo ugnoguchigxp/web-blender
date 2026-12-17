@@ -1,23 +1,37 @@
-// Midnight r7's sculpt was built in head-local right/forward/down coordinates.
+// Midnight's sculpt was built in head-local right/forward/down coordinates.
 // The glTF stores the sculpt's head angle in the vertices, not the joint.
 import { MathUtils, Matrix4, Vector3 } from "three";
+import { vowels } from "../../../web/src/animation/vowels";
 import { required } from "./glb";
 
 type V = [number, number, number];
 const rad = MathUtils.degToRad;
-const head = new Matrix4()
-	.makeScale(0.0002, 0.0002, 0.0002)
-	.multiply(new Matrix4().makeRotationX(-Math.PI / 2))
-	.multiply(new Matrix4().makeRotationZ(rad(28)))
-	.multiply(new Matrix4().makeTranslation(0, 0, 1600))
-	.multiply(new Matrix4().makeRotationX(Math.PI))
-	.multiply(new Matrix4().makeTranslation(4, 0, 298))
-	.multiply(new Matrix4().makeRotationY(rad(-6.8)))
-	.multiply(new Matrix4().makeRotationX(rad(-1.8)))
-	.multiply(new Matrix4().makeTranslation(0, 0, -285))
-	.multiply(new Matrix4().makeScale(0.953, 1, 0.984));
-const local = head.clone().invert();
-const delta = head.clone().setPosition(0, 0, 0);
+function faceFrame(fitted: boolean) {
+	const head = new Matrix4()
+		.makeScale(0.0002, 0.0002, 0.0002)
+		.multiply(new Matrix4().makeRotationX(-Math.PI / 2))
+		.multiply(new Matrix4().makeRotationZ(rad(fitted ? 33 : 28)))
+		.multiply(new Matrix4().makeTranslation(0, 0, 1600))
+		.multiply(new Matrix4().makeRotationX(Math.PI))
+		.multiply(
+			fitted
+				? new Matrix4().makeTranslation(0, -18, 299)
+				: new Matrix4().makeTranslation(4, 0, 298),
+		)
+		.multiply(new Matrix4().makeRotationY(rad(fitted ? 0 : -6.8)))
+		.multiply(new Matrix4().makeRotationX(rad(fitted ? -3 : -1.8)))
+		.multiply(new Matrix4().makeTranslation(0, 0, -285))
+		.multiply(
+			fitted
+				? new Matrix4().makeScale(0.888, 0.967, 0.953)
+				: new Matrix4().makeScale(0.953, 1, 0.984),
+		);
+	const local = head.clone().invert();
+	const delta = head.clone().setPosition(0, 0, 0);
+	return { local, delta };
+}
+const portrait = faceFrame(false),
+	upright = faceFrame(true);
 const clamp = (v: number) => Math.max(0, Math.min(1, v));
 const bell = (x: number) => Math.exp(-x * x);
 const smooth = (v: number) => MathUtils.smoothstep(v, 0, 1);
@@ -32,7 +46,12 @@ export type Shape = {
 	colors?: Float32Array;
 };
 
-export function shapeKeys(name: string, positions: Float32Array) {
+export function shapeKeys(
+	name: string,
+	positions: Float32Array,
+	fitted = false,
+) {
+	const { local, delta } = fitted ? upright : portrait;
 	const keys: Shape[] = [];
 	const vertices = Array.from({ length: positions.length / 3 }, (_, i) =>
 		new Vector3().fromArray(positions, i * 3).applyMatrix4(local),
@@ -127,6 +146,14 @@ export function shapeKeys(name: string, positions: Float32Array) {
 			);
 		}
 	}
+	if (name === "LowerLid") {
+		shape(
+			"ParamEyeBallY",
+			"視線の上下",
+			(p) => [0, 0, -0.86 * bell((Math.abs(p.x) - 48) / 22)],
+			[-1, 1],
+		);
+	}
 	if (eye) {
 		shape(
 			"ParamEyeBallX",
@@ -137,6 +164,25 @@ export function shapeKeys(name: string, positions: Float32Array) {
 		shape("ParamEyeBallY", "視線の上下", () => [0, -0.12, -2.55], [-1, 1]);
 	}
 	if (["UpperLip", "LowerLip", "Smile", "Face"].includes(name)) {
+		for (const v of vowels) {
+			shape(v.id, `口形「${v.label}」`, (p) => {
+				const x = Math.abs(p.x);
+				const mask =
+					name === "Face"
+						? smooth((p.y - 62) / 30) *
+							bell((p.z - 367) / 23) *
+							bell((x - 33) / 32)
+						: 1;
+				const amount = mask * (name === "Face" ? 0.62 : 1);
+				return [
+					p.x * v.width * amount,
+					(v.round * 4.1 + 0.8 * v.width) * amount,
+					((name === "Face" ? 2.2 : 1) * v.round - 4 * v.width) *
+						amount *
+						smooth((x - 5) / 30),
+				];
+			});
+		}
 		shape(
 			"ParamMouthForm",
 			"口角",
@@ -164,7 +210,15 @@ export function shapeKeys(name: string, positions: Float32Array) {
 				const round = clamp(1 - (p.x / 40) ** 2);
 				if (name === "Face") {
 					const jaw = smooth((p.z - 358) / 41) * smooth((p.y - 27) / 71);
-					return [0, -2.2 * jaw, 10.5 * jaw];
+					const cheek =
+						bell((Math.abs(p.x) - 48) / 25) *
+						bell((p.z - 345) / 26) *
+						smooth((p.y - 58) / 29);
+					return [
+						-Math.sign(p.x) * 1.5 * cheek,
+						-2.2 * jaw - 0.85 * cheek,
+						10.5 * jaw + 2 * cheek,
+					];
 				}
 				if (name === "Smile") {
 					// Follow the asymmetric seam of the original half-smile. Its

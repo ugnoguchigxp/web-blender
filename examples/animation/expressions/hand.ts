@@ -118,7 +118,7 @@ const between = (name: string, t: number): Weights => ({
 	Wrist: 1 - t,
 	[name]: t,
 });
-export function handSurface() {
+export function handSurface(fitted = false, joinedHands = false) {
 	const cage: Vertex[] = [],
 		faces: Face[] = [];
 	const add = (p: Vector3, skin: Weights, shade = 0) =>
@@ -158,8 +158,8 @@ export function handSurface() {
 			let y = (shift + r * u) * (1 - flare) + required(columns[col]) * flare;
 			if (edge) y += u * (1.42 - 0.8 * flare);
 			const arc = 1 - (0.12 + 0.25 * (1 - flare)) * u * u;
-			const tendon =
-				col % 2 === 1 ? (last ? 1.36 : 0.82) * flare : -0.12 * flare;
+			const knuckle = joinedHands ? 1.04 : 1.36;
+			const tendon = (col % 2 === 1 ? (last ? knuckle : 0.82) : -0.12) * flare;
 			const thenar = mound * Math.exp(-((u - 0.55) ** 2) * 4);
 			const x = edge
 				? 0
@@ -237,8 +237,18 @@ export function handSurface() {
 		});
 		const profile: [number, number, Weights, number][] = thumb
 			? [
-					[-3.15, 1.21, between(start, 0.45), 0],
-					[-1.28, 1.12, { Wrist: 0.28, [start]: 0.55, [prox]: 0.17 }, 0.08],
+					[
+						joinedHands ? -2.1 : -3.15,
+						joinedHands ? 1.07 : 1.21,
+						between(start, 0.45),
+						0,
+					],
+					[
+						joinedHands ? -1.02 : -1.28,
+						joinedHands ? 1.06 : 1.12,
+						{ Wrist: 0.28, [start]: 0.55, [prox]: 0.17 },
+						0.08,
+					],
 					[0, 1.075, { Wrist: 0.13, [start]: 0.42, [prox]: 0.45 }, 0.15],
 					[1.4, 1.04, { Wrist: 0.048, [start]: 0.152, [prox]: 0.8 }, 0.07],
 					[3.5, 0.94, { [prox]: 1 }, 0],
@@ -253,12 +263,32 @@ export function handSurface() {
 			: [
 					[a * 0.32, 1.079, mix(start, prox, 0.94), 0.17],
 					[a * 0.64, 1.025, { [prox]: 1 }, 0],
-					[a - 1, 1.028, mix(prox, mid, 0.09), 0],
-					[a, 1.055, mix(prox, mid, 0.5), 0.58],
-					[a + 0.85, 0.95, mix(prox, mid, 0.91), 0.22],
+					[
+						a - (joinedHands ? 1.46 : 1),
+						1.028,
+						mix(prox, mid, joinedHands ? 0.14 : 0.09),
+						0,
+					],
+					[
+						a,
+						fitted ? 1.022 : 1.085,
+						mix(prox, mid, 0.5),
+						fitted ? 0.32 : 0.58,
+					],
+					[
+						a + (joinedHands ? 1.34 : 0.85),
+						0.95,
+						mix(prox, mid, joinedHands ? 0.86 : 0.91),
+						0.22,
+					],
 					[a + b * 0.58, 0.88, { [mid]: 1 }, 0],
 					[a + b - 0.67, 0.89, mix(mid, tip, 0.1), 0],
-					[a + b, 0.92, mix(mid, tip, 0.5), 0.45],
+					[
+						a + b,
+						fitted ? 0.917 : 0.957,
+						mix(mid, tip, 0.5),
+						fitted ? 0.27 : 0.45,
+					],
 					[a + b + 0.77, 0.86, mix(mid, tip, 0.92), 0.25],
 					[end - c * 0.48, 0.87, { [tip]: 1 }, 0],
 					[end - 0.95, 0.78, { [tip]: 1 }, 0.04],
@@ -283,14 +313,17 @@ export function handSurface() {
 				if (dorsal && d >= end - c + 0.7) x *= 0.88;
 				if (!dorsal) x += crease * 0.22;
 				if (!thumb && dorsal && d <= a + 0.85) x += 0.08 * cos;
-				if (!thumb && dorsal && d === a) x += 0.105 * cos;
+				if (!thumb && dorsal && d === a)
+					x += (joinedHands ? 0.025 : 0.155) * cos;
+				// Leave space between the relaxed fingers past the webs.
+				if (joinedHands && !thumb) x *= 0.977;
 				if (d < 0.4 * a && !thumb) x += cos * 0.065;
 				const flex = crease * (dorsal ? 0.55 : 1);
 				const groove =
 					!thumb && (k === 2 || k === 6) && d <= a + 0.85 ? 0.22 : 0;
 				ring.push(
 					add(
-						point(d, x, sin * width * 1.06),
+						point(d, x, sin * width * (joinedHands && !thumb ? 0.986 : 1.06)),
 						skin,
 						flex + groove + (k === 0 ? 0 : 0.08),
 					),
@@ -315,9 +348,9 @@ export function handSurface() {
 			for (let k = 0; k < 10; k++) {
 				const s = (k <= 4 ? k : 9 - k) / 2 - 1;
 				const h =
-					0.817 -
-					0.206 * s * s -
-					0.14 * (1 - u) ** 4 -
+					(joinedHands ? 0.874 : 0.84) -
+					(joinedHands ? 0.215 : 0.232) * s * s -
+					0.12 * (1 - u) ** 4 -
 					0.17 * u ** 5 -
 					(k >= 5 ? 0.26 : 0);
 				ring.push(
@@ -326,7 +359,7 @@ export function handSurface() {
 							end -
 								c * (0.851 - 0.675 * u + (0.06 * u - 0.045 * (1 - u)) * s * s),
 							h,
-							w * s,
+							w * s * (joinedHands && !thumb ? 0.93 : 1),
 						),
 						{ [tip]: 1 },
 					),

@@ -1,8 +1,10 @@
 // Read the local Eumenes presentation contract at bake time only. Nothing in
 // the browser bundle imports another checkout or needs the Cubism runtime.
+
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { vowels } from "../../../web/src/animation/vowels";
 
 export type Pose = Record<string, number>;
 export type Curve = { Target: string; Id: string; Segments: number[] };
@@ -106,6 +108,9 @@ export function readCurve(segments: number[]) {
 
 // The speech preview uses a silent test envelope. Real speech amplitudes can
 // override it independently of lip curvature in the viewer.
+const syllable = [
+	0, 1, 2, 3, 4, 0, 4, 1, 3, 2, 4, 0, 1, 2, 3, 0, 4, 1, 2, 3, 0, 4, 2,
+];
 function articulation(t: number) {
 	const syllables = [
 		0.9, 0.45, 0.68, 0.8, 0, 0.7, 0.94, 0.48, 0.68, 0, 0.62, 0.97, 0.4, 0.86,
@@ -206,10 +211,14 @@ export async function performances(root: string, presetsOnly = false) {
 			(gesture ? gesture.duration + 1.6 : resting ? 15 : 6) * fps,
 		);
 		const poses: Pose[] = [];
+		let previousBlink = 0;
 		for (let i = 0; i <= frames; i++) {
 			const t = i / fps,
 				remaining = (frames - i) / fps;
-			const mouth = state === "speaking" ? articulation(t) : 0;
+			const vowel =
+				vowels[syllable[Math.floor(t * 4.2) % syllable.length] ?? 0];
+			const pressure = state === "speaking" ? articulation(t) : 0;
+			const mouth = pressure * (vowel?.opening ?? 1);
 			const preset: Pose = face(
 				t,
 				i === 0 ? 0 : 1 / fps,
@@ -240,9 +249,21 @@ export async function performances(root: string, presetsOnly = false) {
 					pose[id] = mix(pose[id] ?? 0, angle, touch);
 				}
 			}
-			const open = 1 - blink(t);
-			for (const eye of ["ParamEyeLOpen", "ParamEyeROpen"])
-				pose[eye] = (pose[eye] ?? 1) * open;
+			if (vowel && pressure > 0) pose[vowel.id] = pressure / 0.7;
+			const closed = blink(t);
+			pose.ParamEyeLOpen = (pose.ParamEyeLOpen ?? 1) * (1 - closed);
+			pose.ParamEyeROpen =
+				(pose.ParamEyeROpen ?? 1) * (1 - 0.84 * closed - 0.16 * previousBlink);
+			previousBlink = closed;
+			if (key === "worry") {
+				const anticipation = ease(t / 0.23) * ease(remaining / 0.53);
+				pose.ParamEyeBallY = mix(pose.ParamEyeBallY ?? 0, -0.62, anticipation);
+				pose.ParamAngleY = mix(
+					pose.ParamAngleY ?? 0,
+					-14,
+					ease((t - 0.11) / 0.32) * ease((0.7 - t) / 0.25),
+				);
+			}
 			// Three full breaths. Mirror the signed entry into the tail so the
 			// angular velocity as well as the pose agrees across the loop seam.
 			const strength = ease(remaining / (resting ? 2.25 : 0.52));
@@ -257,6 +278,45 @@ export async function performances(root: string, presetsOnly = false) {
 					(resting && turn ? 0.74 : 1);
 			}
 			poses.push(pose);
+		}
+		// The eyes acquire a new direction a few frames before the head settles.
+		for (const [i, p] of poses.entries()) {
+			const next = poses[Math.min(i + 3, frames)];
+			const w = ease(i / 7) * ease((frames - i) / 7);
+			for (const axis of ["X", "Y"]) {
+				const id = `ParamEyeBall${axis}`;
+				const delta =
+					(next?.[`ParamAngle${axis}`] ?? 0) - (p[`ParamAngle${axis}`] ?? 0);
+				p[id] = Math.max(
+					-1,
+					Math.min(1, mix(p[id] ?? 0, (next?.[id] ?? 0) + delta * 0.023, w)),
+				);
+			}
+		}
+		// A short change of drawing can otherwise move a 3D wrist a full hand
+		// width in one frame. Filter only the external arm channels, leaving
+		// the keyed finger snap and all facial curves at authored resolution.
+		const armInputs = new Set(
+			poses.flatMap((p) =>
+				Object.keys(p).filter((id) => /^Param(Arm|Shoulder|Hand)/.test(id)),
+			),
+		);
+		for (const id of armInputs) {
+			const values = poses.map((p) => p[id] ?? 0);
+			for (const [i, p] of poses.entries()) {
+				let sum = 0,
+					weight = 0;
+				for (let j = Math.max(0, i - 10); j <= Math.min(i + 10, frames); j++) {
+					const w = Math.exp(-(((i - j) / 5.5) ** 2));
+					sum += w * (values[j] ?? 0);
+					weight += w;
+				}
+				p[id] = mix(
+					values[i] ?? 0,
+					sum / weight,
+					ease(i / 8) * ease((frames - i) / 8),
+				);
+			}
 		}
 		return { motion, poses, fps };
 	});

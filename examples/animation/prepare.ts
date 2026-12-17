@@ -29,6 +29,7 @@ export function packExample(
 	animated: Buffer,
 	name: string,
 	label: string,
+	largePreview = false,
 ) {
 	const original = new Map(views(base).map((v) => [v.hash, v.offset]));
 	const copies: [number, number, number][] = [];
@@ -45,7 +46,11 @@ export function packExample(
 	}
 	literals.push(animated.subarray(pos));
 	const data = Bun.zstdCompressSync(Buffer.concat(literals), { level: 19 });
-	if (!copies.length || data.length > 512 * 1024)
+	// The normal bundle budget remains 512 KiB. Larger rigs can opt into
+	// one MiB locally only when the saved model supplies most of the GLB.
+	const shared = copies.reduce((n, [, , length]) => n + length, 0);
+	const budget = largePreview && shared >= animated.length / 2 ? 1024 : 512;
+	if (!copies.length || data.length > budget * 1024)
 		throw Error(
 			"共通データが不足しています。手元の GLB として開いてください。",
 		);
@@ -62,16 +67,20 @@ export function packExample(
 }
 
 if (import.meta.main) {
-	const [base, animated, label] = process.argv.slice(2);
+	const args = process.argv.slice(2);
+	const large = args.at(-1) === "--large-preview";
+	if (large) args.pop();
+	const [base, animated, label] = args;
 	if (!base || !animated)
 		throw Error(
-			"bun examples/animation/prepare.ts 保存版.glb アニメーション付き.glb [表示名]",
+			"bun examples/animation/prepare.ts 保存版.glb アニメーション付き.glb [表示名] [--large-preview]",
 		);
 	const pack = packExample(
 		await readFile(base),
 		await readFile(animated),
 		basename(animated),
 		label || "動きの見本",
+		large,
 	);
 	await mkdir("out", { recursive: true });
 	await writeFile("out/animation-preview.json", JSON.stringify(pack));

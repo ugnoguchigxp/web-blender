@@ -62,11 +62,28 @@ export function required<T>(item: T | undefined): T {
 // and material images retain their original bytes and accessor indices.
 export function editRig(source: string) {
 	const bytes = readFileSync(source);
+	const digest = sha256(bytes);
+	const portraitFit =
+		digest ===
+		"21d8be8b53b6ffd103f816b1edf3e12421062f985c115528157352f159477628";
+	const joinedHands =
+		portraitFit ||
+		digest ===
+			"5000b2a0f214be85b7d9fe8528ae7d6d12e34dd4619b777bf453e296c859311e";
+	const fitted =
+		joinedHands ||
+		digest ===
+			"30df085c9b20ea6da08e9ea237fe8fa0a3b962de3dae4c35a62935c13bebac5a";
+	const fullBody =
+		fitted ||
+		digest ===
+			"9bdc0eb76d8c7a1560e1ba6b39245cdc03f1a28aba85ff42f1341fa0ccd5ca77";
 	if (
-		sha256(bytes) !==
-		"7e281bd255993297518a0e0319c4b37cc21e160804be2d957963a430a31eda3b"
+		!fullBody &&
+		digest !==
+			"7e281bd255993297518a0e0319c4b37cc21e160804be2d957963a430a31eda3b"
 	)
-		throw Error("このスカルプトの座標に一致する Midnight-r7.glb が必要です。");
+		throw Error("対応する Midnight の基本リグが必要です。");
 	const end = 20 + bytes.readUInt32LE(12);
 	const doc: Document = JSON.parse(bytes.toString("utf8", 20, end));
 	const data = bytes.subarray(end + 8);
@@ -164,5 +181,14 @@ export function editRig(source: string) {
 			...buffers,
 		]);
 	}
-	return { doc, floats, add, build };
+	return {
+		doc,
+		floats,
+		add,
+		build,
+		fullBody,
+		fitted,
+		joinedHands,
+		portraitFit,
+	};
 }

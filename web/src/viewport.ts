@@ -15,12 +15,14 @@ import {
 
 import { parseGlb } from "./glb";
 import { pinned } from "./sceneLink";
+import { createStudioLighting, studioBackground } from "./studioLighting";
 
 export type Mode = "select" | TransformControlsMode;
 const views = {
 	iso: [1.05, -1.8, 1.08],
 	front: [0, -1, 0],
 	right: [1, 0, 0],
+	back: [0, 1, 0],
 	top: [0, -0.00001, 1],
 } satisfies Record<string, Vec>;
 export type View = keyof typeof views;
@@ -107,6 +109,7 @@ export function viewport(
 	});
 	renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 	renderer.shadowMap.enabled = true;
+	renderer.shadowMap.type = T.PCFShadowMap;
 	// The directional shadow is independent of the view camera.
 	renderer.shadowMap.autoUpdate = false;
 	const world = new T.Scene();
@@ -131,11 +134,13 @@ export function viewport(
 	maker.dispose();
 	const key = new T.DirectionalLight(0xfff4ee, 2);
 	key.castShadow = true;
-	key.shadow.mapSize.set(1024, 1024);
-	key.shadow.normalBias = 0.15;
+	const shadowSize = Math.min(2048, renderer.capabilities.maxTextureSize);
+	key.shadow.mapSize.setScalar(shadowSize);
 	const rim = new T.DirectionalLight(0xd5e7ff, 1.35);
 	rim.position.set(3, 4, 5);
-	world.add(key, key.target, rim, new T.AmbientLight(0xecf3ff, 0.45));
+	const ambient = new T.AmbientLight(0xecf3ff, 0.45);
+	world.add(key, key.target, rim, ambient);
+	const studio = createStudioLighting(renderer, world, "z");
 	const plane = new T.Mesh(
 		new T.PlaneGeometry(1, 1),
 		new T.ShadowMaterial({ opacity: 0.24, depthWrite: false }),
@@ -242,7 +247,9 @@ export function viewport(
 				mat.color.set(name === focus ? 0x86d2ff : 0x162635);
 				mat.opacity = name === focus ? 1 : 0.45;
 				line.visible =
-					data?.textures && textures && !wire ? false : name === focus || !wire;
+					(data?.textures || data?.engine === "glb@2") && textures && !wire
+						? false
+						: name === focus || !wire;
 			}
 	}
 	tool.addEventListener("dragging-changed", (e) => {
@@ -419,6 +426,13 @@ export function viewport(
 	}
 	return {
 		frame,
+		studioLighting(enabled: boolean) {
+			if (enabled === studio.enabled) return;
+			studio.enable(enabled);
+			world.background = enabled ? new T.Color(studioBackground) : null;
+			if (root && enabled) studio.prepare(root);
+			updateShadows();
+		},
 		framePart() {
 			const part = focus && data?.report.parts[focus];
 			if (!part) return;
@@ -437,6 +451,7 @@ export function viewport(
 			if (textures === enabled) return;
 			textures = enabled;
 			shade();
+			if (root && studio.enabled) studio.prepare(root);
 			configure();
 		},
 		cancelGesture,
@@ -641,6 +656,15 @@ export function viewport(
 					if (!(obj instanceof T.Mesh)) return;
 					obj.castShadow = true;
 					obj.receiveShadow = true;
+					for (const material of [obj.material].flat()) {
+						if (material instanceof T.MeshStandardMaterial && material.map) {
+							material.map.anisotropy = Math.min(
+								8,
+								renderer.capabilities.getMaxAnisotropy(),
+							);
+						}
+					}
+					if (next.engine === "glb@2") return;
 					const line = new T.LineSegments(
 						new T.EdgesGeometry(obj.geometry, 28),
 						new T.LineBasicMaterial({ transparent: true }),
@@ -664,9 +688,14 @@ export function viewport(
 			);
 			plane.scale.setScalar(radius * 6);
 			plane.position.set(aim.x, aim.y, bounds.min.z - radius * 0.0001);
-			key.position.copy(aim).add(new V(-2, -3, 5).multiplyScalar(radius));
+			key.position.copy(aim).addScaledVector(new V(-2, -3, 5), radius);
 			key.target.position.copy(aim);
+			studio.fit(bounds);
+			if (studio.enabled) studio.prepare(model);
 			const s = radius * 1.4;
+			// Scale the offset with the shadow texel footprint, including on full figures.
+			key.shadow.normalBias = (2 * s) / shadowSize;
+			key.shadow.bias = -0.000072;
 			Object.assign(key.shadow.camera, {
 				left: -s,
 				right: s,
@@ -685,7 +714,13 @@ export function viewport(
 				previous / radius > 1.6 ||
 				aim.distanceTo(orbit.target) > radius
 			)
-				frame(first ? (data.textures ? "front" : "iso") : undefined);
+				frame(
+					first
+						? data.textures || data.engine === "glb@2"
+							? "front"
+							: "iso"
+						: undefined,
+				);
 			shade();
 			configure();
 			updateShadows();
@@ -713,6 +748,7 @@ export function viewport(
 			clean(grid);
 			clean(plane);
 			clean(dimensions);
+			studio.dispose();
 			key.shadow.dispose();
 			env.dispose();
 			renderer.dispose();

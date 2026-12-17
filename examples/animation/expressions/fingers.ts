@@ -1,7 +1,6 @@
 import { MathUtils, Matrix4, Quaternion, Vector3 } from "three";
 import { turn } from "./gestures";
 import { fingers, thumbBase, thumbMiddle, thumbTip } from "./hand";
-import { sculpt } from "./handMesh";
 
 type Digit = "Thumb" | (typeof fingers)[number]["name"];
 const rad = MathUtils.degToRad;
@@ -15,6 +14,15 @@ const rest: Record<Digit, Angles> = {
 	Middle: [11, 17, 8, 0],
 	Ring: [14, 20, 10, 0],
 	Pinky: [17, 21, 11, 0],
+};
+// Offset the resting curl only. Keep the existing grip and contact angles
+// after the hand has reached the face, sleeve or opposite palm.
+const relaxedCurl: Record<Digit, Angles> = {
+	Thumb: [-2, 8, -5, 2],
+	Index: [0, 13, 1, -8.4],
+	Middle: [2, 11, 1, -9.7],
+	Ring: [3, 10, 0, -10.5],
+	Pinky: [6.5, 10, 0, -11.6],
 };
 const fist: Record<Digit, Angles> = {
 	Thumb: [-43, -56, 8, 8],
@@ -43,19 +51,42 @@ export function fingerAngles(
 	t: number,
 	duration: number,
 ): Angles {
+	const offset = {
+		Thumb: 0.017,
+		Index: 0.0,
+		Middle: 0.012,
+		Ring: 0.03,
+		Pinky: 0.048,
+	}[digit];
+	const phase = smooth(t, 0, 0.2) * smooth(duration - t, 0, 0.2);
+	const lead = t - offset * phase;
 	let target = rest[digit];
 	let amount = 0;
 	if (key === "thinking" || key === "admiration") {
 		amount = smooth(t, 0.32, 1.15) * smooth(duration - t, 0.32, 1.15);
 		if (digit === "Thumb") target = [-10, 0, 17, 6];
-		if (digit === "Pinky") target = [13, 20, 10, 0];
+		if (digit === "Pinky") target = [13, 19, 9, 0];
+	} else if (key === "greeting" || key === "wry" || key === "speaking") {
+		amount = smooth(lead, 0.23, 1.16) * smooth(duration - t, 0.28, 1.27);
+		const spread = { Thumb: 0, Index: 4, Middle: 1, Ring: -2, Pinky: -6 }[
+			digit
+		];
+		const relax = key === "speaking" ? 0.77 : key === "wry" ? 0.62 : 0.32;
+		if (digit === "Thumb") target = [-10, -10, 13, 6];
+		else
+			target = [
+				rest[digit][0] * relax + 2 * Math.sin(5.8 * lead),
+				rest[digit][1] * relax,
+				rest[digit][2] * relax,
+				spread * (1 - relax),
+			];
 	} else if (key === "apologetic" || key === "worry") {
-		amount = smooth(t, 0.2, 0.92) * smooth(duration - t, 0.2, 0.92);
+		amount = smooth(lead, 0.2, 0.91) * smooth(duration - t, 0.2, 0.92);
 		target = (key === "worry" ? brow : together)[digit];
 	} else if (key === "joy" || key === "curiosity") {
 		const snap = key === "joy";
 		amount =
-			smooth(t, 0.15, 0.75) *
+			smooth(lead, 0.15, 0.74) *
 			(snap ? 1 - smooth(t, 1.55, 2.22) : smooth(duration - t, 0.27, 1.12));
 		target = fist[digit];
 		if (snap) {
@@ -88,7 +119,10 @@ export function fingerRig(
 	fore: Joint,
 	attach: Attach,
 	world: Matrix4,
+	sculpt: Matrix4,
+	fitted: boolean,
 	side: "R" | "L",
+	joinedHands = false,
 ) {
 	const sign = side === "R" ? -1 : 1;
 	const basis = new Matrix4()
@@ -120,8 +154,19 @@ export function fingerRig(
 			node: bone.node,
 			sample(key, t, duration) {
 				const angles = fingerAngles(key, name, t, duration);
+				// Empty clip keys sample the resting pose on the inactive side.
+				const relaxed = key
+					? 1 - smooth(Math.min(t, duration - t), 0.1, 0.69)
+					: 1;
+				const delta = joinedHands
+					? relaxedCurl[name]
+					: fitted && name === "Thumb"
+						? [-13, 10, -4, 1]
+						: [];
 				const angle = (i: number) =>
-					rad((rest[name][i] ?? 0) + (angles[i] ?? 0));
+					rad(
+						(rest[name][i] ?? 0) + (angles[i] ?? 0) + (delta[i] ?? 0) * relaxed,
+					);
 				if (name === "Thumb") {
 					if (part === "Base")
 						return new Quaternion()

@@ -216,8 +216,44 @@ function Parameter({
 	);
 }
 
+function MotionLevel({
+	label,
+	value,
+	set,
+	seconds = false,
+}: {
+	label: string;
+	value: number;
+	set: (v: number) => void;
+	seconds?: boolean;
+}) {
+	const display = seconds
+		? `${value.toFixed(2)} 秒`
+		: `${Math.round(value * 100)}%`;
+	return (
+		<label>
+			<span className="motionRow">
+				{label}
+				<span className="fill" />
+				<span className="motionMeasure">{display}</span>
+			</span>
+			<input
+				aria-label={label}
+				aria-valuetext={display}
+				type="range"
+				min="0"
+				max={seconds ? 1 : 100}
+				step={seconds ? 0.05 : 1}
+				value={seconds ? value : Math.round(value * 100)}
+				onChange={(e) =>
+					set(e.currentTarget.valueAsNumber / (seconds ? 1 : 100))
+				}
+			/>
+		</label>
+	);
+}
+
 function ExpressionPicker({ player, update }: Actions) {
-	const [group, show] = useState<"emotion" | "motion">("emotion");
 	const current = player.motion;
 	const strengthLabel =
 		current && current === player.idle ? "待機の揺れ" : "表情の強さ";
@@ -225,40 +261,22 @@ function ExpressionPicker({ player, update }: Actions) {
 		<div className="expressionPicker">
 			<div className="motionRow motionCaption">
 				<Smile size={16} />
-				表情モーション
+				モーション
 				<span className="fill" />
 				{current && <strong>{current.label}</strong>}
 			</div>
-			<div className="motionTabs">
-				<button
-					type="button"
-					aria-pressed={group === "emotion"}
-					onClick={() => show("emotion")}
-				>
-					感情
-				</button>
-				<button
-					type="button"
-					aria-pressed={group === "motion"}
-					onClick={() => show("motion")}
-				>
-					基本動作
-				</button>
-			</div>
-			<div className="expressionGrid" data-group={group}>
-				{player.motions
-					.filter((m) => m.group === group)
-					.map((m) => (
-						<button
-							type="button"
-							key={m.clip}
-							aria-pressed={current === m}
-							onClick={() => update((p) => p.trigger(m.index))}
-						>
-							{m.label}
-						</button>
-					))}
-			</div>
+			<fieldset className="expressionGrid" aria-label="モーション一覧">
+				{player.motions.map((m) => (
+					<button
+						type="button"
+						key={m.clip}
+						aria-pressed={current === m}
+						onClick={() => update((p) => p.trigger(m.index))}
+					>
+						{m.label}
+					</button>
+				))}
+			</fieldset>
 			{player.idle && (
 				<div className="motionRow idleChoice">
 					<label>
@@ -287,25 +305,26 @@ function ExpressionPicker({ player, update }: Actions) {
 				</div>
 			)}
 			{current && (
-				<label>
-					<div className="motionRow">
-						{strengthLabel}
-						<span className="fill" />
-						<span className="motionMeasure">
-							{Math.round(player.intensity * 100)}%
-						</span>
-					</div>
-					<input
-						type="range"
-						aria-label={strengthLabel}
-						min={0}
-						max={100}
-						value={Math.round(player.intensity * 100)}
-						onChange={(e) =>
-							update((p) => p.setIntensity(e.target.valueAsNumber / 100))
-						}
+				<div className="motionLevels">
+					<MotionLevel
+						label={strengthLabel}
+						value={player.intensity}
+						set={(v) => update((p) => p.setIntensity(v))}
 					/>
-				</label>
+					{player.hasGesture && (
+						<MotionLevel
+							label="身振りの大きさ"
+							value={player.gesture}
+							set={(v) => update((p) => p.setGesture(v))}
+						/>
+					)}
+					<MotionLevel
+						label="移行時間"
+						seconds
+						value={player.transitionSeconds}
+						set={(v) => update((p) => p.setTransitionSeconds(v))}
+					/>
+				</div>
 			)}
 		</div>
 	);
@@ -438,10 +457,12 @@ function Parameters({
 export function AnimationMode({
 	project,
 	revision,
+	backLabel = "モデリングに戻る",
 	close,
 }: {
-	project: Project;
+	project: Pick<Project, "id" | "title">;
 	revision: number;
+	backLabel?: string;
 	close: () => void;
 }) {
 	const dialog = useRef<HTMLDialogElement>(null);
@@ -538,11 +559,11 @@ export function AnimationMode({
 				<button
 					type="button"
 					className="codeBtn"
-					title="モデリングに戻る（Esc）"
+					title={`${backLabel}（Esc）`}
 					onClick={close}
 				>
 					<ArrowLeft size={16} />
-					モデリングに戻る
+					{backLabel}
 				</button>
 				<i className="sep" />
 				<strong>
@@ -650,7 +671,9 @@ export function AnimationMode({
 							<div className="motionName">
 								<span className="tag">
 									{asset.saved
-										? `${asset.variant ? "動きの見本" : "保存版"} r${asset.saved.revision}`
+										? asset.variant
+											? `r${asset.saved.revision} 用の見本`
+											: `保存版 r${asset.saved.revision}`
 										: "手元の GLB"}
 								</span>
 								<strong>{asset.name}</strong>

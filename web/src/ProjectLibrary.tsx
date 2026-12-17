@@ -61,6 +61,8 @@ export function ProjectLibrary({
 	const versions = history.filter((h) => h.projectId === selected);
 	const version = versions.find((h) => h.revision === chosen) ?? versions[0];
 	const current = scene.projectId === selected;
+	const animated =
+		version?.revision === scene.revision && scene.engine === "glb@2";
 	const locked = busy || pending;
 	const active = project?.version;
 	useEffect(() => {
@@ -259,14 +261,28 @@ export function ProjectLibrary({
 									3D プリント · 姿勢を検査
 								</button>
 								<div>
-									{["glb", "png", "stl", "3mf", "obj", "step"].map((f) => (
+									<a
+										href={pinned(
+											`/?project=${project.id}&revision=${version.revision}&mode=animation`,
+										)}
+										target="_blank"
+										rel="noopener noreferrer"
+									>
+										アニメーションで開く
+									</a>
+									{(animated
+										? ["glb", "png"]
+										: ["glb", "png", "stl", "3mf", "obj", "step"]
+									).map((f) => (
 										<a key={f} href={file(version.revision, f)} download>
 											{f.toUpperCase()}
 										</a>
 									))}
 								</div>
 								<small>
-									STL は色なし。STEP は形状により平面近似を含みます。
+									{animated
+										? "ボーンとアニメーションは GLB に含まれます。"
+										: "STL は色なし。STEP は形状により平面近似を含みます。"}
 								</small>
 								{history.length === 50 && (
 									<button

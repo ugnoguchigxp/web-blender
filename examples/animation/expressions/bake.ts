@@ -10,7 +10,7 @@ import { type Pose, performances } from "./performance";
 const [rig, checkout, dest, mode] = process.argv.slice(2);
 if (!rig || !checkout || !dest || (mode && mode !== "--presets-only"))
 	throw Error(
-		"bun examples/animation/expressions/bake.ts Midnight-r7.glb ../eumenes 出力先 [--presets-only]",
+		"bun examples/animation/expressions/bake.ts 基本リグ.glb ../eumenes 出力先 [--presets-only]",
 	);
 const packed = editRig(rig);
 const { doc, floats, add, build } = packed;
@@ -99,37 +99,8 @@ for (const [node, n] of doc.nodes.entries()) {
 		primitive = required(m.primitives[0]),
 		a = primitive.attributes;
 	const points = floats(required(a.POSITION));
-	if (arms.bind(n.name, points, primitive)) continue;
-	// Fade the upper body's influence out through the waist. Garment layers
-	// use the same height field, and the hips have a stable base.
-	if (
-		n.name !== "Neck" &&
-		floats(required(a.WEIGHTS_0))[0] === 1 &&
-		points.some((v, i) => i % 3 === 1 && v < 0.169)
-	) {
-		const weights = new Float32Array((points.length / 3) * 4);
-		const joints = new Uint8Array(weights.length);
-		for (let i = 0; i < points.length / 3; i++) {
-			const height = required(points[3 * i + 1]);
-			const chestWeight =
-				Math.round(128 * MathUtils.smoothstep(height, 0.069, 0.169)) / 128;
-			const torsoWeight =
-				Math.round(128 * MathUtils.smoothstep(height, 0.061, 0.124)) / 128;
-			let j = 4 * i;
-			if (chestWeight > 0) weights[j++] = chestWeight;
-			if (torsoWeight > chestWeight) {
-				joints[j] = arms.waistIndex;
-				weights[j++] = torsoWeight - chestWeight;
-			}
-			if (torsoWeight < 1) {
-				joints[j] = 3;
-				weights[j] = 1 - torsoWeight;
-			}
-		}
-		a.JOINTS_0 = add(joints, "VEC4", true);
-		a.WEIGHTS_0 = add(weights, "VEC4", true);
-	}
-	const keys = shapeKeys(n.name, points);
+	if (arms.bind(node, n.name, points, primitive)) continue;
+	const keys = shapeKeys(n.name, points, packed.fitted);
 	if (!keys.length) continue;
 	const offset = primitive.targets?.length ?? 0;
 	const colors = keys.some((k) => k.colors);
@@ -283,14 +254,24 @@ doc.animations = [...animations, base];
 const mapping = {
 	version: 1,
 	focus: [0.003, 0.26, 0.005],
-	follow: "Waist_JNT",
+	follow: "Thorax_JNT",
+	...(packed.fullBody ? { portraitHeight: 0.297 } : {}),
+	expressionNodes: faces.map((f) => f.node),
 	motions: cues.map((c) => c.motion),
 	inputs: [...controls.values()],
 };
 doc.extras = { ...doc.extras, formaControls: mapping };
 const bytes = build();
 await mkdir(dest, { recursive: true });
-const name = "Midnight-r7-Expressions";
+const name = packed.portraitFit
+	? "Midnight-r28-Full"
+	: packed.joinedHands
+		? "Midnight-r20-Full"
+		: packed.fitted
+			? "Midnight-r12-Full"
+			: packed.fullBody
+				? "Midnight-r9-Full"
+				: "Midnight-r8-Expressions";
 await writeFile(join(dest, `${name}.glb`), bytes);
 await writeFile(
 	join(dest, `${name}.controls.json`),

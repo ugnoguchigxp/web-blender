@@ -1,22 +1,27 @@
 import { Euler, MathUtils, Matrix4, Quaternion, Vector3 } from "three";
 import type { Profile } from "../../../web/src/animation/controls";
+import { bodyRig } from "./body";
 import { fingerRig } from "./fingers";
-import { gesture, turn, waistRotation } from "./gestures";
+import { gesture, turn } from "./gestures";
 import { type editRig, type Primitive, required } from "./glb";
-import { handMeshes } from "./handMesh";
+import { handFrame, handMeshes } from "./handMesh";
+import { articulatedArm } from "./kinematics";
 import type { Pose } from "./performance";
+import { blend, elbowFold, skinMesh } from "./tailoring";
 
 const rad = MathUtils.degToRad;
 const smooth = MathUtils.smoothstep;
 
 // Invert the source sculpt's arm pose. Both sleeves and all fingers share
 // this transform, including the slight asymmetry across the shoulders.
-const world = new Matrix4()
+const torso = new Matrix4()
 	.makeScale(0.0002, 0.0002, 0.0002)
 	.multiply(new Matrix4().makeRotationX(-Math.PI / 2))
 	.multiply(new Matrix4().makeRotationZ(turn))
 	.multiply(new Matrix4().makeTranslation(0, 0, 1600))
-	.multiply(new Matrix4().makeRotationX(Math.PI))
+	.multiply(new Matrix4().makeRotationX(Math.PI));
+const world = torso
+	.clone()
 	.multiply(new Matrix4().makeTranslation(-26, -14, 1346))
 	.multiply(new Matrix4().makeRotationY(rad(-2.55)))
 	.multiply(new Matrix4().makeTranslation(0, 0, -1340));
@@ -116,10 +121,29 @@ export function armPose(
 }
 
 export function armRig(
-	{ doc, add, floats }: ReturnType<typeof editRig>,
+	packed: ReturnType<typeof editRig>,
 	chest: number,
 	controls: Map<string, Input>,
 ) {
+	const { doc, add, floats, fullBody, fitted, joinedHands } = packed;
+	const skeletonFrame = fitted ? torso : world;
+	const sculpt = handFrame(fitted);
+	// The full-length sculpt stands square with the sleeves 8° out. Use the
+	// same frame for the sleeve geometry and the finger bind matrices.
+	const bindFrame = (sign: number) =>
+		fullBody
+			? torso
+					.clone()
+					.multiply(new Matrix4().makeTranslation(sign * 250, 0, 670))
+					.multiply(new Matrix4().makeRotationY(rad(sign * 8)))
+					.multiply(new Matrix4().makeTranslation(-sign * 250, 0, -670))
+			: world;
+	const frames = { L: bindFrame(1), R: bindFrame(-1) };
+	const inverse = {
+		L: frames.L.clone().invert(),
+		R: frames.R.clone().invert(),
+	};
+	const toBody = torso.clone().invert();
 	const skin = required(doc.skins[0]);
 	const matrices = [
 		...floats(skin.inverseBindMatrices),
@@ -142,7 +166,7 @@ export function armRig(
 			y: number,
 			z: number,
 		) {
-			const position = new Vector3(sign * x, y, z).applyMatrix4(world);
+			const position = new Vector3(sign * x, y, z).applyMatrix4(skeletonFrame);
 			const matrix = new Matrix4().makeRotationY(turn).setPosition(position);
 			const relative = base.matrix.clone().invert().multiply(matrix);
 			const translation = new Vector3()
@@ -158,13 +182,56 @@ export function armRig(
 			previous.children ??= [];
 			previous.children.push(node);
 			const index = skin.joints.push(node) - 1;
-			matrices.push(...matrix.clone().invert().toArray());
+			const bind = matrix.clone().invert();
+			if (fullBody && name !== "Shoulder" && name !== "Scapula")
+				bind.multiply(skeletonFrame).multiply(inverse[side]);
+			matrices.push(...bind.toArray());
 			return { node, index, matrix };
 		}
+		// The source gestures used the tilted torso of the half-length portrait.
+		// Record those local offsets only for the IK targets, never the rest pose.
+		const originalPoint = (x: number, depth: number, h: number) =>
+			new Vector3(sign * x, depth, h).applyMatrix4(world);
+		const originalLink = (a: Vector3, b: Vector3) =>
+			b
+				.clone()
+				.sub(a)
+				.applyAxisAngle(new Vector3(0, 1, 0), -turn);
+		const oldShoulder = originalPoint(106, 14, 611),
+			oldArm = originalPoint(250, 15, 670),
+			oldElbow = originalPoint(313, -25, 983);
+		const source = fitted
+			? {
+					// Depth lost at the bridge determines where the palm can rest.
+					faceInset: packed.portraitFit ? 0.00405 : 0,
+					origin: oldShoulder
+						.clone()
+						.sub(new Vector3(sign * 106, 14, 611).applyMatrix4(torso)),
+					links: {
+						upper: originalLink(oldShoulder, oldArm),
+						fore: originalLink(oldArm, oldElbow),
+						hand: originalLink(oldElbow, originalPoint(330, 82, 1366)),
+					},
+				}
+			: undefined;
 		const shoulder = joint("Shoulder", parent, 106, 14, 611);
 		const upper = joint("UpperArm", shoulder, 250, 15, 670);
 		const fore = joint("Forearm", upper, 313, -25, 983);
-		const hand = joint("Wrist", fore, 330, 82, 1366);
+		const elbow = joint("ElbowFold", upper, 313, -25, 983);
+		const scapula = joint("Scapula", shoulder, 250, 15, 670);
+
+		const roll = joint("ForearmRoll", fore, 313, -25, 983);
+		const distal = joint("CuffRoll", roll, 313, -25, 983);
+		const hand = joint("Wrist", distal, 330, fitted ? 42 : 82, 1366);
+		const offset = (n: typeof upper) =>
+			new Vector3().fromArray(
+				required(required(doc.nodes[n.node]).translation),
+			);
+		const links = {
+			upper: offset(upper),
+			fore: offset(fore),
+			hand: offset(hand),
+		};
 		function input(
 			id: string,
 			text: string,
@@ -193,67 +260,145 @@ export function armRig(
 		input("ArmLift", "腕の前後", upper, "X", [-20, 85], -1);
 		input("ArmSpread", "腕の開き", upper, "Z", [-8, 80], sign);
 		input("Elbow", "肘の曲げ", fore, "X", [0, 125], -1);
+		required(controls.get(`Elbow${side}`)).targets.push({
+			node: elbow.node,
+			name: required(doc.nodes[elbow.node]).name,
+			axis: "X",
+			degrees: [0, -62.5],
+		});
 		input("Wrist", "手首の傾き", hand, "Z", [-35, 35], sign);
-		return { shoulder, upper, fore, hand, joint };
+		return {
+			shoulder,
+			upper,
+			fore,
+			hand,
+			joint,
+			elbow,
+			roll,
+			distal,
+			scapula,
+			source,
+			links,
+		};
 	}
 	const sides = { L: chain("L"), R: chain("R") };
 	const fingers = {
-		L: fingerRig(sides.L.hand, sides.L.fore, sides.L.joint, world, "L"),
-		R: fingerRig(sides.R.hand, sides.R.fore, sides.R.joint, world, "R"),
+		L: fingerRig(
+			sides.L.hand,
+			sides.L.distal,
+			sides.L.joint,
+			skeletonFrame,
+			sculpt,
+			fitted,
+			"L",
+			joinedHands,
+		),
+		R: fingerRig(
+			sides.R.hand,
+			sides.R.distal,
+			sides.R.joint,
+			skeletonFrame,
+			sculpt,
+			fitted,
+			"R",
+			joinedHands,
+		),
 	};
-	// Insert the waist after calculating the original shoulder bind frames.
-	// The resting chest stays at the same model-space position.
-	const hip = new Vector3(0, 0.091, 0.015).applyAxisAngle(
-		new Vector3(0, 1, 0),
-		turn,
-	);
-	const waist =
-		doc.nodes.push({
-			name: "Waist_JNT",
-			translation: hip.toArray(),
-			children: [chest],
-		}) - 1;
-	required(doc.nodes[skin.skeleton]).children = [waist];
-	required(doc.nodes[chest]).translation = chestPosition.sub(hip).toArray();
-	const waistIndex = skin.joints.push(waist) - 1;
-	matrices.push(...new Matrix4().makeTranslation(hip).invert().toArray());
+	const body = bodyRig(packed, matrices, chest, chestPosition, sides);
+	let sleeveNode: number | undefined;
 	skin.inverseBindMatrices = add(new Float32Array(matrices), "MAT4");
-	const hands = handMeshes(world, add, {
-		L: fingers.L.joints,
-		R: fingers.R.joints,
-	});
-	function bind(name: string, points: Float32Array, primitive: Primitive) {
-		if (!armParts.has(name)) return hands(name, primitive);
-		const attributes = primitive.attributes;
-		const weights = new Float32Array((points.length / 3) * 4);
-		const joints = new Uint8Array(weights.length);
-		const p = new Vector3();
-		for (let i = 0; i < points.length / 3; i++) {
-			p.fromArray(points, 3 * i).applyMatrix4(local);
-			const { shoulder, upper, fore, hand } = p.x > 0 ? sides.L : sides.R;
-			const [first, second, w] =
-				p.z < 835
-					? [
-							shoulder,
-							upper,
-							smooth(p.z + 0.53 * (Math.abs(p.x) - 245), 581, 762),
-						]
-					: p.z < 1240
-						? [upper, fore, smooth(p.z, 853, 1113)]
-						: [fore, hand, smooth(p.z, 1353, 1405)];
-			const amount = Math.round(256 * w) / 256;
-			if (amount < 1) {
-				joints[4 * i] = first.index;
-				weights[4 * i] = 1 - amount;
-			}
-			if (amount > 0) {
-				const index = 4 * i + (amount === 1 ? 0 : 1);
-				joints[index] = second.index;
-				weights[index] = amount;
-			}
+	const hands = handMeshes(
+		frames,
+		add,
+		{
+			L: fingers.L.joints,
+			R: fingers.R.joints,
+		},
+		sculpt,
+		fitted,
+		joinedHands,
+	);
+	function bind(
+		node: number,
+		name: string,
+		points: Float32Array,
+		primitive: Primitive,
+	) {
+		if (!armParts.has(name)) {
+			if (hands(name, primitive)) return true;
+			body.bind(name, points, primitive);
+			return false;
 		}
-		attributes.JOINTS_0 = add(joints, "VEC4", true);
-		attributes.WEIGHTS_0 = add(weights, "VEC4", true);
+		skinMesh(add, primitive, points, (p) => {
+			const side =
+				p.clone().applyMatrix4(fullBody ? toBody : local).x > 0 ? "L" : "R";
+			p.applyMatrix4(inverse[side]);
+			const {
+				scapula: sleeveCap,
+				upper,
+				fore,
+				elbow,
+				roll,
+				distal,
+				hand,
+			} = sides[side];
+			if (p.z < 835) {
+				const cap = smooth(p.z + 0.28 * (Math.abs(p.x) - 260), 590, 791);
+				const seam = fullBody
+					? (1 - cap) * 0.48 * (1 - smooth(Math.abs(p.x), 182, 295))
+					: (1 - cap) * 0.33 * (1 - smooth(Math.abs(p.x), 160, 250));
+				return [
+					[fullBody ? sides[side].shoulder.index : 0, seam],
+					[sleeveCap.index, 1 - cap - seam],
+					[upper.index, cap],
+				];
+			}
+			if (p.z < 1113) {
+				const u = (p.z - 983) / 130;
+				const a = smooth(-u, 0, 1),
+					b = smooth(u, 0, 1);
+				const edge = (1 - a - b) * 0.115;
+				return [
+					[upper.index, a + edge],
+					[elbow.index, 1 - a - b - 2 * edge],
+					[fore.index, b + edge],
+				];
+			}
+			if (p.z < 1215)
+				return blend(fore.index, roll.index, smooth(p.z, 1113, 1215));
+			if (p.z < 1350)
+				return blend(roll.index, distal.index, 0.76 * smooth(p.z, 1215, 1350));
+			const bend = 0.13 * smooth(p.z, 1350, 1368);
+			return [
+				[roll.index, 0.24],
+				[distal.index, 0.76 - bend],
+				[hand.index, bend],
+			];
+		});
+		if (name === "Sleeves") {
+			sleeveNode = node;
+			const mesh = required(
+				doc.meshes[required(required(doc.nodes[node]).mesh)],
+			);
+			mesh.extras = { targetNames: ["ElbowCloth_L", "ElbowCloth_R"] };
+			mesh.weights = [0, 0];
+			primitive.targets = [1, -1].map((sign, i) => {
+				required(controls.get(i ? "ElbowR" : "ElbowL")).targets.push({
+					node,
+					name,
+					morph: i,
+					weights: [0, 1],
+				});
+				return {
+					POSITION: add(
+						elbowFold(points, i ? frames.R : frames.L, sign),
+						"VEC3",
+						true,
+						true,
+					),
+				};
+			});
+		}
 		return true;
 	}
 	function animate(
@@ -262,7 +407,7 @@ export function armRig(
 		key: string,
 		write: (
 			node: number,
-			path: "rotation",
+			path: "rotation" | "weights",
 			values: number[],
 			times: Float32Array,
 		) => void,
@@ -282,15 +427,16 @@ export function armRig(
 			);
 		}
 		const duration = (poses.length - 1) / fps;
-		const waistKeys = poses.map((_, i) =>
-			waistRotation(key, i / fps, duration),
-		);
-		bakeRotation(waist, waistKeys);
+		body.animate(poses, fps, key, bakeRotation);
+		const folds: number[][] = [];
 		for (const side of ["L", "R"] as const) {
 			// Key the neutral fingers too, so changing Blender actions clears
 			// the previous gesture even when no digit moves in the new clip.
 			const animateHand =
 				key === "apologetic" ||
+				key === "wry" ||
+				key === "speaking" ||
+				(side === "R" && key === "greeting") ||
 				(side === "L" && (key === "thinking" || key === "admiration")) ||
 				(side === "R" &&
 					(key === "joy" || key === "curiosity" || key === "worry"));
@@ -308,18 +454,96 @@ export function armRig(
 						new Float32Array([0]),
 					);
 			}
-			const samples = poses.map((p, i) =>
-				armPose(p, key, i / fps, (poses.length - 1) / fps, side),
+			const chain = sides[side];
+			const samples = poses.map((_, i) =>
+				articulatedArm(
+					(time) => {
+						const pose = armPose(
+							required(poses[Math.round(time * fps)]),
+							key,
+							time,
+							duration,
+							side,
+						);
+						if (fullBody) {
+							// Rest with a little space between the wrist and the jacket. Fade
+							// out the spread before the hand reaches its contact target.
+							const rest =
+								1 -
+								smooth(
+									new Quaternion().angleTo(pose.upper) +
+										new Quaternion().angleTo(pose.fore),
+									rad(4),
+									rad(61),
+								);
+							pose.upper.premultiply(
+								new Quaternion().setFromAxisAngle(
+									new Vector3(0, 0, 1),
+									rad(side === "L" ? 8 : -8) * rest,
+								),
+							);
+						}
+						if (fitted) {
+							// An open hand hangs closer to vertical than the outward slope of the cuff.
+							const relaxed =
+								1 -
+								smooth(
+									new Quaternion().angleTo(pose.upper) +
+										new Quaternion().angleTo(pose.fore),
+									rad(13),
+									rad(58),
+								);
+							const sign = side === "L" ? 1 : -1;
+							pose.hand.premultiply(
+								new Quaternion().setFromEuler(
+									new Euler(
+										rad((joinedHands ? -2.8 : -6) * relaxed),
+										rad((joinedHands ? 18.5 : -6) * sign * relaxed),
+										rad((joinedHands ? 0 : -5) * sign * relaxed),
+									),
+								),
+							);
+						}
+						return pose;
+					},
+					chain.links,
+					side,
+					key,
+					i / fps,
+					duration,
+					fullBody,
+					chain.source,
+				),
 			);
-			for (const part of ["shoulder", "upper", "fore", "hand"] as const) {
+			folds.push(
+				samples.map(
+					(s) => Math.round(1024 * smooth(s.bend, rad(12), rad(122))) / 1024,
+				),
+			);
+			for (const part of [
+				"shoulder",
+				"upper",
+				"fore",
+				"hand",
+				"elbow",
+				"roll",
+				"distal",
+				"scapula",
+			] as const) {
 				bakeRotation(
-					sides[side][part].node,
-					samples.map((sample) => sample[part]),
+					chain[part].node,
+					samples.map((s) => s[part]),
 				);
 			}
 		}
+		write(
+			required(sleeveNode),
+			"weights",
+			poses.flatMap((_, i) => folds.map((f) => required(f[i]))),
+			Float32Array.from(poses, (_, i) => i / fps),
+		);
 	}
-	return { bind, animate, waistIndex };
+	return { bind, animate };
 }
 
 // Keep sharp gestures at full resolution. Omit a key only if spherical

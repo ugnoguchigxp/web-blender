@@ -1,10 +1,13 @@
 import { Matrix4, Vector3 } from "three";
 import { type editRig, type Primitive, required } from "./glb";
 import { handSurface } from "./hand";
-export const sculpt = new Matrix4()
-	.makeTranslation(333, 86, 1366)
-	.multiply(new Matrix4().makeRotationZ((31 * Math.PI) / 180))
-	.scale(new Vector3(5, 5, 5));
+export function handFrame(fitted: boolean) {
+	const scale = fitted ? 6.4 : 5;
+	return new Matrix4()
+		.makeTranslation(333, fitted ? 46 : 86, 1366)
+		.multiply(new Matrix4().makeRotationZ((31 * Math.PI) / 180))
+		.scale(new Vector3(scale, scale, scale));
+}
 
 // Power-of-two steps compress well and keep the hand coordinates within
 // half a micrometre. Directions are unit vectors to within 0.00006.
@@ -13,11 +16,22 @@ function packed(values: number[], bits: number) {
 	return Float32Array.from(values, (v) => Math.round(v * scale) / scale);
 }
 export function handMeshes(
-	world: Matrix4,
+	world: Record<"L" | "R", Matrix4>,
 	add: ReturnType<typeof editRig>["add"],
 	joints: Record<"L" | "R", Map<string, number>>,
+	sculpt: Matrix4,
+	fitted: boolean,
+	joinedHands = false,
 ) {
-	const { points, faces } = handSurface();
+	const { points, faces } = handSurface(fitted, joinedHands);
+	// Preserve a narrow wrist inside the cuff as the palm widens.
+	if (fitted)
+		for (const { p } of points) {
+			const u = Math.max(0, Math.min(1, (p.z + 1) / 9));
+			const width = 0.77 + 0.23 * u * u * (3 - 2 * u);
+			p.x *= width;
+			p.y *= width;
+		}
 	const normals = points.map(() => new Vector3());
 	const pieces = new Map<string, number[]>();
 	const p = (i: number) => required(points[i]).p;
@@ -29,8 +43,11 @@ export function handMeshes(
 			.cross(p(d).clone().sub(p(b)))
 			.normalize();
 		for (const i of loop) required(normals[i]).add(normal);
-		if (!pieces.has(part)) pieces.set(part, []);
-		required(pieces.get(part)).push(a, b, c, a, c, d);
+		// The latest sculpt stores the skin in one mesh. Keep the shared
+		// vertices at the webs, with each nail in its own material slot.
+		const piece = joinedHands && !/nails$/i.test(part) ? "Palms" : part;
+		if (!pieces.has(piece)) pieces.set(piece, []);
+		required(pieces.get(piece)).push(a, b, c, a, c, d);
 	}
 	return (name: string, primitive: Primitive) => {
 		const triangles = pieces.get(name);
@@ -46,7 +63,7 @@ export function handMeshes(
 		const nail = name.endsWith("nails") || name.endsWith("Nails");
 		for (const side of ["L", "R"] as const) {
 			const mirror = side === "R";
-			const matrix = world
+			const matrix = world[side]
 				.clone()
 				.multiply(new Matrix4().makeScale(mirror ? -1 : 1, 1, 1))
 				.multiply(sculpt);

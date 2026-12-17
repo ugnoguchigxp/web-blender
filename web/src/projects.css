@@ -1,11 +1,14 @@
 .projectShelf {
 	display: grid;
-	grid-template-columns: minmax(185px, 37%) 1fr;
+	grid-template-columns: minmax(185px, 37%) minmax(0, 1fr);
 	border-top: 1px solid var(--line);
 }
 .projectShelf nav {
+	flex-direction: column;
+	align-items: stretch;
 	max-height: 64dvh;
-	overflow: auto;
+	overflow-x: hidden;
+	overflow-y: auto;
 	border-right: 1px solid var(--line);
 }
 .projectShelf nav button {
@@ -19,6 +22,7 @@
 	gap: 10px;
 }
 .projectShelf nav img {
+	flex-shrink: 0;
 	width: 64px;
 	height: 64px;
 	border-radius: 6px;
@@ -34,6 +38,9 @@
 .projectShelf section {
 	min-width: 0;
 	padding: 14px;
+}
+.projectShelf section button {
+	white-space: normal;
 }
 .projectShelf .projectPreview {
 	width: 100%;
@@ -71,10 +78,12 @@ button.projectTitle {
 }
 @media (max-width: 620px) {
 	.projectShelf {
-		grid-template-columns: 1fr;
+		grid-template-columns: minmax(0, 1fr);
 	}
 	.projectShelf nav {
 		max-height: 22dvh;
+		border-right: 0;
+		border-bottom: 1px solid var(--line);
 	}
 	.projectShelf .projectPreview {
 		height: 20dvh;

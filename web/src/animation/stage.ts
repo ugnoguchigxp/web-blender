@@ -1,7 +1,13 @@
 import * as T from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import {
+	createStudioLighting,
+	hasColorMap,
+	studioBackground,
+} from "../studioLighting";
 import type { Playback } from "./playback";
+import { vowels } from "./vowels";
 
 export const views = {
 	full: "全体",
@@ -38,7 +44,10 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 
 	const key = new T.DirectionalLight(0xffeedc, 2.55);
 	key.castShadow = true;
-	key.shadow.mapSize.set(1024, 1024);
+	const shadowSize = Math.min(2048, renderer.capabilities.maxTextureSize);
+	key.shadow.mapSize.setScalar(shadowSize);
+	key.shadow.radius = 2;
+	key.shadow.bias = -0.00012;
 	const fill = new T.DirectionalLight(0xd4e6ff, 1.05);
 	fill.position.set(3.5, 1.2, 2.3);
 	const rim = new T.DirectionalLight(0xe2effe, 2.6);
@@ -51,6 +60,7 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 		new T.HemisphereLight(0xfdf7ef, 0xc1b2b1, 0.42),
 	);
 
+	const studio = createStudioLighting(renderer, scene);
 	let current: Playback | undefined;
 	let frameId = 0;
 	let disposed = false;
@@ -90,14 +100,27 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 		const mouth =
 			speech && current.controls.find((c) => c.id === "ParamMouthOpenY");
 		const original = mouth?.read();
+		const restore: (() => void)[] = [];
 		if (mouth && speech) {
-			mouth.write(speech.read());
+			const open = speech.read();
+			let adjustment = 0;
+			for (const [i, vowel] of vowels.entries()) {
+				const control = current.controls.find((c) => c.id === vowel.id);
+				if (!control) continue;
+				const value = control.read();
+				restore.push(() => control.write(value));
+				const w = speech.shape[i] ?? 0;
+				control.write(w);
+				adjustment += w * (1 - vowel.opening);
+			}
+			mouth.write(open * (1 - adjustment));
 			renderer.shadowMap.needsUpdate = true;
 		}
 		followPose();
 		renderer.render(scene, camera);
 		// Leave the animation mixer's sampled pose intact for scrubbing.
 		if (mouth && original !== undefined) mouth.write(original);
+		for (const reset of restore) reset();
 		if (playing || speech) change();
 		if (current.playing || speech?.active) requestDraw();
 	}
@@ -134,14 +157,16 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 		const target = orbit.target.copy(center);
 		const extent = Math.max(size.x, size.y, size.z);
 		span = extent * 1.17;
-		minWidth = view === "upper" ? size.y * 1.02 : 0;
+		// Use the same portrait crop for the bust and the full figure.
+		const height = Math.min(size.y, current?.profile?.portraitHeight ?? size.y);
+		minWidth = view === "upper" ? height * 1.02 : 0;
 		if (view === "upper") {
-			span = size.y * 0.81;
-			target.y += size.y * 0.145;
+			span = height * 0.81;
+			target.y += size.y * 0.5 - height * 0.355;
 		} else if (view !== "full" && focus) {
 			target.fromArray(focus);
-			if (view === "bust") target.y -= size.y * 0.055;
-			span = size.y * (view === "face" ? 0.215 : 0.39);
+			if (view === "bust") target.y -= height * 0.055;
+			span = height * (view === "face" ? 0.215 : 0.39);
 		}
 		camera.zoom = 1;
 		camera.near = extent * 0.001;
@@ -163,6 +188,13 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 			const extent = bounds.getSize(new T.Vector3()).length();
 			if (!extent || !Number.isFinite(extent))
 				throw Error("表示できる形状がありません。別の GLB を選んでください。");
+			const textured = hasColorMap(model);
+			studio.enable(textured);
+			scene.background = textured ? new T.Color(studioBackground) : null;
+			if (textured) {
+				studio.fit(bounds);
+				studio.prepare(model);
+			}
 			bounds.getCenter(center);
 			bounds.getSize(size);
 			model.traverse((o) => {
@@ -185,7 +217,7 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 			shadow.near = extent;
 			shadow.far = extent * 3;
 			shadow.updateProjectionMatrix();
-			key.shadow.normalBias = extent * 0.00065;
+			key.shadow.normalBias = (shadow.right - shadow.left) / shadowSize;
 			current?.gltf.scene.removeFromParent();
 			current = player;
 			scene.add(model);
@@ -198,13 +230,11 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 				focus.fromArray(profile.focus);
 				anchor.worldToLocal(anchorLocal.copy(focus));
 			}
-			frame(
-				player.controls.some((c) => c.id === "ElbowR")
-					? "upper"
-					: player.profile?.focus
-						? "bust"
-						: "full",
-			);
+			// When the portrait is only a crop, show the complete model first.
+			if (profile?.portraitHeight && size.y > profile.portraitHeight)
+				frame("full");
+			else if (player.controls.some((c) => c.id === "ElbowR")) frame("upper");
+			else frame(profile?.focus ? "bust" : "full");
 			refresh();
 		},
 		dispose() {
@@ -213,6 +243,7 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 			cancelAnimationFrame(frameId);
 			orbit.removeEventListener("change", requestDraw);
 			orbit.dispose();
+			studio.dispose();
 			key.shadow.dispose();
 			env.dispose();
 			renderer.dispose();

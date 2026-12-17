@@ -4,11 +4,13 @@ import { createHash } from "node:crypto";
 // second while the triangle changes shape. The second clip has no rotation.
 export function animationFixture({
 	animate = true,
+	color = false,
 	morph = true,
 	external = false,
 	controls,
 }: {
 	animate?: boolean;
+	color?: boolean;
 	morph?: boolean;
 	external?: boolean;
 	controls?: unknown;
@@ -20,6 +22,7 @@ export function animationFixture({
 		[0, 0, 0, 1, 0, Math.sin(Math.PI / 12), 0, Math.cos(Math.PI / 12)],
 		[0, 1],
 	];
+	if (color) arrays.push(Array(9).fill(1), Array(9).fill(-0.15));
 	const bin = Buffer.from(new Float32Array(arrays.flat()).buffer);
 	let offset = 0;
 	const bufferViews = arrays.map((a) => {
@@ -46,8 +49,10 @@ export function animationFixture({
 			{
 				primitives: [
 					{
-						attributes: { POSITION: 0 },
-						targets: morph ? [{ POSITION: 1 }] : undefined,
+						attributes: { POSITION: 0, COLOR_0: color ? 5 : undefined },
+						targets: morph
+							? [{ POSITION: 1, COLOR_0: color ? 6 : undefined }]
+							: undefined,
 					},
 				],
 				extras: morph ? { targetNames: ["Close"] } : undefined,
@@ -59,6 +64,7 @@ export function animationFixture({
 			{ type: "SCALAR", count: 2, min: [0], max: [1] },
 			{ type: "VEC4", count: 2 },
 			{ type: "SCALAR", count: 2 },
+			...(color ? [5, 6].map(() => ({ type: "VEC3", count: 3 })) : []),
 		].map((def, i) => ({ ...def, componentType: 5126, bufferView: i })),
 		buffers: [{ byteLength: bin.length }],
 		bufferViews,

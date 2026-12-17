@@ -12,6 +12,8 @@ import { evaluate } from "../api/modules/scene/engine";
 import { studio } from "../api/modules/scene/service";
 import type { Change, Signal } from "../shared/schemas/scene";
 
+import { animationFixture } from "./animation-fixture";
+
 // Integration tests can evaluate several revisions before asserting the final state.
 setDefaultTimeout(30_000);
 
@@ -1246,4 +1248,63 @@ test("incompatible or missing texture data leaves the revision untouched", async
 		expect([404, 422]).toContain(result.status);
 		expect(scene.read().revision).toBe(1);
 	}
+});
+
+test("animated snapshots keep embedded controls and original files across undo, redo and opening the project", async () => {
+	const { scene, app, post } = await setup();
+	const original = scene.file(1, "glb");
+	const png = scene.file(1, "png");
+	const { profile } = animationFixture();
+	const { bytes } = animationFixture({ controls: profile });
+	const save = (model: typeof bytes, base = 1, id = 1) =>
+		scene.saveAnimation(base, id, model, png, "アニメーション");
+	await expect(save(bytes, 1, 2)).rejects.toThrow();
+	await expect(save(bytes, 2)).rejects.toThrow();
+	await expect(
+		save(animationFixture({ external: true }).bytes),
+	).rejects.toThrow();
+	await expect(
+		save(animationFixture({ animate: false }).bytes),
+	).rejects.toThrow();
+	await expect(save(Buffer.alloc(0))).rejects.toThrow();
+	expect(scene.read().revision).toBe(1);
+	expect(await save(bytes)).toMatchObject({
+		revision: 2,
+		projectId: 1,
+		engine: "glb@2",
+		undoRevision: 1,
+		report: {
+			parts: {
+				Lid: {
+					tris: 1,
+					watertight: false,
+					boundary_edges: 3,
+					size: [2000, 0, 2000],
+				},
+			},
+		},
+	});
+	expect(
+		Buffer.from(
+			await (await app.request("/api/revisions/2/glb")).arrayBuffer(),
+		),
+	).toEqual(bytes);
+	const change = async (change: Change, status = 200) => {
+		const res = await post("edit", {
+			baseRevision: scene.read().revision,
+			actor: "web",
+			change,
+		});
+		expect(res.status).toBe(status);
+	};
+	await change({ type: "params", values: { angle: 18 } }, 409);
+	await change({ type: "undo" });
+	expect(scene.file(3, "glb")).toEqual(original);
+	await change({ type: "redo" });
+	expect(scene.file(4, "glb")).toEqual(bytes);
+	await change({ type: "createProject", title: "別作品", source: initial });
+	await change({ type: "openProject", projectId: 1, revision: 4 });
+	expect(scene.file(6, "glb")).toEqual(bytes);
+	expect(scene.file(6, "png")).toEqual(png);
+	expect(scene.file(1, "glb")).toEqual(original);
 });

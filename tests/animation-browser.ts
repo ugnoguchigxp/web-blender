@@ -193,6 +193,7 @@ try {
 				version: 1,
 				focus: profile.focus,
 				motions: cues,
+				expressionNodes: [1],
 				inputs: profile.inputs.map((v) =>
 					v.id === "ParamEyeLOpen" ? { ...v, id: "ParamMouthOpenY" } : v,
 				),
@@ -200,12 +201,22 @@ try {
 		}).bytes,
 	};
 	await input.setInputFiles(embedded);
+	const picker = mode.getByRole("group", { name: "モーション一覧" });
+	await expect(picker.getByRole("button")).toHaveText(["待機", "喜び"]);
+	await expect(button("感情")).toHaveCount(0);
+	await expect(button("基本動作")).toHaveCount(0);
+	await expect(button("待機")).toHaveAttribute("aria-pressed", "true");
 	const idle = mode.getByLabel("自動で待機");
 	const status = mode.locator(".motionNotice");
 	await expect(idle).toBeChecked();
 	await expect(status).toContainText("待機");
 	await expect(button("一時停止")).toBeVisible();
+	const fade = mode.getByLabel("移行時間");
+	await fade.fill("0.3");
+	await expect(fade).toHaveAttribute("aria-valuetext", "0.30 秒");
 	await button("喜び").click();
+	await expect(button("喜び")).toHaveAttribute("aria-pressed", "true");
+	await expect(button("待機")).toHaveAttribute("aria-pressed", "false");
 	await expect(status).toContainText("喜び");
 	await expect(status).toContainText("待機");
 	await button("静止").click();
@@ -224,6 +235,28 @@ try {
 	await expect(meter).toHaveJSProperty("value", 0);
 	await button("音声を外す").click();
 	await expect(audio).toHaveCount(0);
+	await input.setInputFiles({
+		...embedded,
+		name: "layers.glb",
+		buffer: animationFixture({
+			controls: {
+				...profile,
+				expressionNodes: [1],
+				motions: [
+					{ ...cues[0], clip: "Blink" },
+					{ ...cues[1], clip: "Turn" },
+				],
+			},
+		}).bytes,
+	});
+	await expect(mode).toContainText("layers.glb");
+	await button("静止").click();
+	await button("喜び").click();
+	await button("一時停止").click();
+	await mode.getByLabel("表情の強さ").fill("50");
+	await mode.getByLabel("身振りの大きさ").fill("70");
+	await expect(mode.getByLabel("表情の強さ")).toHaveValue("50");
+	await expect(mode.getByLabel("身振りの大きさ")).toHaveValue("70");
 	await page.emulateMedia({ reducedMotion: "reduce" });
 	await input.setInputFiles({ ...embedded, name: "reduced.glb" });
 	await expect(mode).toContainText("reduced.glb");
@@ -272,6 +305,26 @@ try {
 	await expect(mode).toContainText("保存版 r2");
 	await button("モデリングに戻る").click();
 	await expect(editor).toHaveAttribute("data-revision", "2");
+	// A library link plays the selected revision without switching the editor.
+	await page.setViewportSize({ width: 1366, height: 980 });
+	page.on("dialog", (dialog) => dialog.accept());
+	const link = `${origin}/?sceneId=${scene.sceneId}&project=${initial.projectId}&revision=1&mode=animation`;
+	await page.goto(link);
+	await expect(mode).toContainText("保存版 r1");
+	await expect(editor).toHaveCount(0);
+	await button("作品一覧に戻る").click();
+	await expect(page.getByLabel("保存版", { exact: true })).toHaveValue("1");
+	const open = page.getByRole("link", { name: "アニメーションで開く" });
+	const href = new URL((await open.getAttribute("href")) ?? "", origin);
+	for (const [key, value] of new URL(link).searchParams)
+		assert.equal(href.searchParams.get(key), value);
+	href.searchParams.set("project", String(initial.projectId + 1));
+	await page.goto(href.href);
+	await expect(
+		page.getByText("作品と保存版が一致しません", { exact: false }),
+	).toBeVisible();
+	await expect(mode).toHaveCount(0);
+	assert.equal(scene.read().revision, 2);
 	assert.deepEqual(writes, []);
 	assert.deepEqual(errors, []);
 	console.log(

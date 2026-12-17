@@ -44,8 +44,14 @@ import { CandidatePanel } from "./CandidatePanel";
 import { Dialog } from "./Dialog";
 import { Inspector } from "./Inspector";
 import { PrimitiveForm } from "./Modeling";
-import { initialCandidate, initialProject, pinned } from "./sceneLink";
-import { useScene } from "./useScene";
+import {
+	initialAnimation,
+	initialCandidate,
+	initialProject,
+	initialRevision,
+	pinned,
+} from "./sceneLink";
+import { api, useScene } from "./useScene";
 import { type Mode, type View, viewport } from "./viewport";
 import "./main.css";
 
@@ -64,6 +70,7 @@ const views: Record<View, string> = {
 	iso: "斜め",
 	front: "正面",
 	right: "右面",
+	back: "背面",
 	top: "上面",
 };
 function actor(name: string) {
@@ -76,9 +83,7 @@ import { ProjectLibrary } from "./ProjectLibrary";
 function Studio() {
 	const [library, showLibrary] = useState(!!initialProject);
 	const [animation, showAnimation] = useState(
-		() =>
-			!initialProject &&
-			new URLSearchParams(location.search).get("mode") === "animation",
+		!initialProject && initialAnimation,
 	);
 	const {
 		scene,
@@ -109,10 +114,15 @@ function Studio() {
 		visibility && visibility.revision === scene?.revision
 			? visibility.hidden
 			: undefined;
-	const [grid, setGrid] = useState(true);
+	const [gridPreference, setGrid] = useState<boolean>();
+	const imported = scene?.engine === "glb@2";
+	const surfaces = !!scene?.textures || imported;
+	const grid = gridPreference ?? !surfaces;
 	const [wire, setWire] = useState(false);
 	const [hiddenTextureRevision, setHiddenTextureRevision] = useState<number>();
 	const textured = hiddenTextureRevision !== scene?.revision;
+	const [lighting, setLighting] = useState<boolean>();
+	const studioLighting = lighting ?? surfaces;
 	const [parallel, setParallel] = useState(false);
 	const [dimensions, setDimensions] = useState(false);
 	const [translucent, setTranslucent] = useState(false);
@@ -203,13 +213,25 @@ function Studio() {
 	useEffect(() => {
 		if (!ready) return;
 		view.current?.select(selected ?? null);
-		view.current?.mode(mode);
+		view.current?.mode(imported ? "select" : mode);
 		view.current?.grid(grid);
 		view.current?.wire(wire);
 		view.current?.textures(textured);
+		view.current?.studioLighting(studioLighting);
 		view.current?.enable(!pending && !animation);
 		view.current?.suspend(animation);
-	}, [ready, selected, mode, wire, grid, pending, textured, animation]);
+	}, [
+		ready,
+		selected,
+		mode,
+		wire,
+		grid,
+		pending,
+		textured,
+		studioLighting,
+		animation,
+		imported,
+	]);
 	useEffect(() => {
 		if (!ready) return;
 		view.current?.projection(parallel);
@@ -239,12 +261,12 @@ function Studio() {
 				return;
 			const k = e.key.toUpperCase();
 			const item = modes.find((m) => m[2] === k);
-			if (item) setMode(item[0]);
+			if (item && !imported) setMode(item[0]);
 			if (k === "F") view.current?.frame();
 		}
 		window.addEventListener("keydown", key);
 		return () => window.removeEventListener("keydown", key);
-	}, [animation, library, scriptOpen, restore, primitiveOpen]);
+	}, [animation, library, scriptOpen, restore, primitiveOpen, imported]);
 	if (!scene)
 		return <main className="splash">{error || "シーンに接続中…"}</main>;
 	const parts = Object.entries(scene.report.parts);
@@ -314,6 +336,7 @@ function Studio() {
 				<button
 					type="button"
 					className="codeBtn"
+					disabled={imported && !dirty}
 					onClick={() => openSource(scene)}
 					aria-label="スクリプト"
 				>
@@ -457,7 +480,7 @@ function Studio() {
 							<button
 								type="button"
 								className="add"
-								disabled={pending}
+								disabled={pending || imported}
 								onClick={() => setMenu(!menu)}
 							>
 								<Plus size={16} />
@@ -513,9 +536,9 @@ function Studio() {
 								type="button"
 								key={type}
 								className="mode"
-								disabled={fatal}
+								disabled={fatal || (imported && type !== "select")}
 								aria-label={label}
-								aria-pressed={mode === type}
+								aria-pressed={(imported ? "select" : mode) === type}
 								title={`${label} (${k})`}
 								onClick={() => {
 									setMode(type);
@@ -620,21 +643,23 @@ function Studio() {
 								ドラッグで視点回転　·　右ドラッグで移動　·　ホイールでズーム
 							</div>
 						)}
-						{!fatal && scene.textures && (
+						{!fatal && (scene.textures || (imported && selected)) && (
 							<div className="textureTools">
-								<button
-									type="button"
-									aria-pressed={textured}
-									title="テクスチャーの表示を切り替え"
-									onClick={() =>
-										setHiddenTextureRevision(
-											textured ? scene.revision : undefined,
-										)
-									}
-								>
-									<Images size={14} />
-									テクスチャー
-								</button>
+								{scene.textures && (
+									<button
+										type="button"
+										aria-pressed={textured}
+										title="テクスチャーの表示を切り替え"
+										onClick={() =>
+											setHiddenTextureRevision(
+												textured ? scene.revision : undefined,
+											)
+										}
+									>
+										<Images size={14} />
+										テクスチャー
+									</button>
+								)}
 								{selected && (
 									<button
 										type="button"
@@ -649,6 +674,14 @@ function Studio() {
 						{!fatal && (
 							<details className="viewportOptions">
 								<summary>表示とスナップ</summary>
+								<label>
+									<input
+										type="checkbox"
+										checked={studioLighting}
+										onChange={(e) => setLighting(e.target.checked)}
+									/>{" "}
+									スタジオ照明
+								</label>
 								<label>
 									<input
 										type="checkbox"
@@ -743,6 +776,29 @@ function Studio() {
 						adopted={accept}
 						context={() => view.current?.context() ?? {}}
 					/>
+				) : imported ? (
+					<aside className="inspector">
+						<h2>アニメーション付き GLB</h2>
+						<div style={{ padding: "14px", lineHeight: 1.8 }}>
+							<p>
+								この版は表示・再生用です。「アニメーション」で動作や表情を確認できます。
+							</p>
+							<p>
+								形状は Blender で編集できます。Forma
+								での編集は履歴から以前の原稿を復元してください。
+							</p>
+							{selected && (
+								<p>
+									{selected}
+									<br />
+									{scene.report.parts[selected]?.size
+										.map((v) => v.toFixed(1))
+										.join(" × ")}{" "}
+									mm
+								</p>
+							)}
+						</div>
+					</aside>
 				) : (
 					<Inspector
 						key={scene.revision}
@@ -974,5 +1030,60 @@ function Studio() {
 		</div>
 	);
 }
+// A saved preview stays on the requested revision even if the shared editor
+// changes projects. Avoid loading the active model or subscribing to edits.
+function RevisionAnimation({ revision }: { revision: number }) {
+	const [title, setTitle] = useState<string>();
+	const [error, setError] = useState("");
+	useEffect(() => {
+		const controller = new AbortController();
+		void api<Pick<Scene, "revision" | "projectId" | "projectTitle">>(
+			`revisions/${revision}`,
+			undefined,
+			controller.signal,
+		)
+			.then((saved) => {
+				if (saved.projectId !== initialProject || saved.revision !== revision)
+					throw Error("指定された作品と保存版が一致しません。");
+				setTitle(saved.projectTitle);
+			})
+			.catch((e) => {
+				if (!controller.signal.aborted) setError(String(e));
+			});
+		return () => controller.abort();
+	}, [revision]);
+	const back = () => {
+		const url = new URL(location.href);
+		url.searchParams.delete("mode");
+		location.replace(url);
+	};
+	if (!title || !initialProject)
+		return (
+			<main className="splash">
+				{error || "保存版を読み込み中…"}
+				{error && (
+					<button type="button" onClick={back}>
+						作品一覧に戻る
+					</button>
+				)}
+			</main>
+		);
+	return (
+		<AnimationMode
+			project={{ id: initialProject, title }}
+			revision={revision}
+			backLabel="作品一覧に戻る"
+			close={back}
+		/>
+	);
+}
+
 const root = document.getElementById("root");
-if (root) createRoot(root).render(<Studio />);
+if (root)
+	createRoot(root).render(
+		initialAnimation && initialRevision ? (
+			<RevisionAnimation revision={initialRevision} />
+		) : (
+			<Studio />
+		),
+	);

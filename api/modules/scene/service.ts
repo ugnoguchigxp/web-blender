@@ -36,6 +36,7 @@ import {
 	type Track,
 	type Work,
 } from "./activity";
+import { animatedEngine, animatedSnapshot } from "./animated";
 import { type Assistant, suggestion } from "./assistant";
 import { bindBrief, buildBrief, editingContext } from "./brief";
 import { Clarification, candidateStore, requestSignature } from "./candidates";
@@ -542,6 +543,13 @@ export async function studio(
 				throw new StudioError("作品の最新版を選択してください", 409);
 		} else if (prior && prior.projectId !== row.projectId)
 			throw new StudioError("別の作品の版は復元できません", 409);
+		if (row.engine === animatedEngine && !prior && !fresh)
+			throw new StudioError(
+				"GLB 版は表示・再生用です。編集するには履歴から Forma 版を復元してください",
+				409,
+			);
+		if (prior?.engine === animatedEngine && (expectations.length || scope))
+			throw new StudioError("GLB 版への復元には加工条件を指定できません", 409);
 		const owner = library.get(prior?.projectId ?? row.projectId);
 		const project = fresh
 			? {
@@ -589,7 +597,14 @@ export async function studio(
 		);
 		// Opening an existing project is a navigation operation. Preserve even
 		// one-time measurements and exports from the originally evaluated version.
-		if (switching && prior && !expectations.length) {
+		if (
+			prior &&
+			!expectations.length &&
+			!scope &&
+			(switching ||
+				prior.engine === animatedEngine ||
+				row.engine === animatedEngine)
+		) {
 			const glb = file(prior.revision, "glb");
 			const evaluated: Evaluated = {
 				source: prior.source,
@@ -1356,9 +1371,65 @@ export async function studio(
 			format: Parameters<typeof exportModel>[1],
 			signal?: AbortSignal,
 		) {
-			return exportModel(revision(number).source, format, processes, signal);
+			const row = revision(number);
+			if (row.engine === animatedEngine)
+				throw new StudioError("GLB 版は GLB で保存してください");
+			return exportModel(row.source, format, processes, signal);
 		},
 		file,
+		// Trusted local imports use the same version check, project and history as edits.
+		async saveAnimation(
+			base: number,
+			projectId: number,
+			glb: Buffer<ArrayBuffer>,
+			png: Buffer<ArrayBuffer>,
+			label: string,
+		) {
+			const row = current(base);
+			if (
+				busy ||
+				row.projectId !== projectId ||
+				library.get(projectId).latest !== base
+			)
+				throw new StudioError("作品または版を確認してください", 409);
+			if (
+				row.design.constraints.length ||
+				row.design.brief?.requirements.length ||
+				row.design.brief?.print
+			)
+				throw new StudioError(
+					"継続する検査条件がある作品です。別作品に取り込んでください",
+					409,
+				);
+			const evaluated = animatedSnapshot(glb, png);
+			const design: Design = {
+				...emptyDesign,
+				selectedId: null,
+				navigation: { undo: base, redo: [] },
+				partIds: partIds(
+					row.design.partIds,
+					Object.keys(evaluated.report.parts),
+					base + 1,
+				),
+			};
+			busy = "cli";
+			try {
+				await commit(
+					base,
+					"cli",
+					label,
+					design,
+					evaluated,
+					library.get(projectId),
+					cliWork(base),
+				);
+				selectedId = null;
+				return read();
+			} finally {
+				busy = null;
+				notify();
+			}
+		},
 		async edit(edit: Edit) {
 			const row = current(edit.baseRevision);
 			if (busy) throw new StudioError("別の編集を評価中です", 409);

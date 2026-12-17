@@ -8,7 +8,9 @@ const profile = z.object({
 	version: z.literal(1),
 	sha256: z.string().regex(/^[a-f0-9]{64}$/i),
 	focus: z.tuple([z.number(), z.number(), z.number()]).optional(),
+	portraitHeight: z.number().positive().optional(),
 	follow: z.string().min(1).optional(),
+	expressionNodes: z.array(z.int().nonnegative()).min(1).optional(),
 	motions: z
 		.array(
 			z.object({

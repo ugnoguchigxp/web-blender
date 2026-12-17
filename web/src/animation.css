@@ -418,20 +418,20 @@ dialog.motion {
 .expressionPicker strong {
 	color: var(--accent);
 }
-.expressionPicker .motionTabs {
-	margin: 0;
-}
 .expressionGrid {
 	display: grid;
-	grid-template-columns: repeat(12, minmax(0, 1fr));
+	margin: 0;
+	padding: 0;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
 	gap: 5px;
+	max-height: 230px;
+	overflow-y: auto;
 }
 .expressionGrid button {
-	grid-column: span 3;
-	min-height: 34px;
+	min-height: 36px;
 	border: 1px solid #3e4653;
-	padding: 5px 1px;
-	font-size: 11.5px;
+	padding: 5px 3px;
+	font-size: 13px;
 	white-space: normal;
 	word-break: keep-all;
 	overflow-wrap: anywhere;
@@ -466,9 +466,6 @@ dialog.motion {
 }
 .voiceTrack .motionRow .motionValue {
 	flex: 0 0 48px;
-}
-.expressionGrid[data-group="motion"] button:nth-child(n + 5) {
-	grid-column: span 4;
 }
 .expressionGrid button[aria-pressed="true"] {
 	border-color: #6096d6;
@@ -524,4 +521,20 @@ dialog.motion {
 .voiceTrack audio {
 	width: 100%;
 	height: 38px;
+}
+.motionLevels {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 4px 14px;
+}
+.motionLevels .motionRow {
+	gap: 2px;
+}
+.motionLevels label:last-child:nth-child(odd) {
+	grid-column: 1 / -1;
+}
+@media (max-width: 1200px) and (min-width: 691px), (max-width: 390px) {
+	.motionLevels {
+		grid-template-columns: 1fr;
+	}
 }

@@ -1,5 +1,31 @@
-import { LoadingManager } from "three";
+import {
+	type BufferAttribute,
+	Float32BufferAttribute,
+	type InterleavedBufferAttribute,
+	LoadingManager,
+	Mesh,
+} from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+// Three r186 accumulates morph colors into a vec4 even with RGB attributes.
+// Use its RGBA path. Relative targets must not change the base opacity.
+function rgba(
+	attribute: BufferAttribute | InterleavedBufferAttribute,
+	alpha: number,
+) {
+	if (attribute.itemSize !== 3) return attribute;
+	const color = new Float32BufferAttribute(attribute.count * 4, 4);
+	for (let i = 0; i < attribute.count; i++) {
+		color.setXYZW(
+			i,
+			attribute.getX(i),
+			attribute.getY(i),
+			attribute.getZ(i),
+			alpha,
+		);
+	}
+	return color;
+}
 
 // Keep the native glTF coordinate system. Only the editor needs mm and Z-up.
 export async function parseGlb(bytes: ArrayBuffer) {
@@ -29,5 +55,18 @@ export async function parseGlb(bytes: ArrayBuffer) {
 		}
 		return { name: "embeddedResources" };
 	});
-	return loader.parseAsync(bytes, "");
+	const gltf = await loader.parseAsync(bytes, "");
+	for (const scene of gltf.scenes)
+		scene.traverse((object) => {
+			if (!(object instanceof Mesh)) return;
+			const geometry = object.geometry;
+			const colors = geometry.morphAttributes.color;
+			const base = geometry.getAttribute("color");
+			if (!base || !colors?.length) return;
+			geometry.setAttribute("color", rgba(base, 1));
+			geometry.morphAttributes.color = colors.map((color: BufferAttribute) =>
+				rgba(color, geometry.morphTargetsRelative ? 0 : 1),
+			);
+		});
+	return gltf;
 }

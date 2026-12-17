@@ -1,5 +1,6 @@
 // Bind the document once. An SSE reconnect must never retarget an open edit.
 const query = new URLSearchParams(location.search);
+export const initialAnimation = query.get("mode") === "animation";
 let pin = query.get("sceneId");
 const candidate = query.get("candidate");
 export const initialCandidate =

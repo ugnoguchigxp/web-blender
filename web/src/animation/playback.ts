@@ -58,6 +58,14 @@ export class Playback {
 	private readonly mixer: T.AnimationMixer;
 	private readonly rig;
 	private action?: T.AnimationAction;
+	private body?: T.AnimationAction;
+	private split = new Map<
+		T.AnimationClip,
+		{ face: T.AnimationClip; body: T.AnimationClip }
+	>();
+	private gestureStrength = 1;
+	private fadeSeconds = 0.5;
+	private offset?: T.AnimationAction;
 	private transition?: T.AnimationAction;
 	motions: Motion[] = [];
 	private expressionStrength = 1;
@@ -101,14 +109,55 @@ export class Playback {
 		this.speed = 1;
 		this.loop = false;
 		const clip = this.clips[index];
-		this.action = clip
-			? this.mixer.clipAction(clip).reset().setLoop(T.LoopOnce, 1).play()
-			: undefined;
-		if (this.action) this.action.paused = true;
+		this.startLayers(clip);
 		this.seek(0);
 		if (!clip && this.controls.length) this.setManual(true);
 	}
 
+	private startLayers(clip?: T.AnimationClip) {
+		const parts = clip && this.split.get(clip);
+		const start = (c?: T.AnimationClip) => {
+			if (!c) return;
+			const action = this.mixer
+				.clipAction(c)
+				.reset()
+				.setLoop(T.LoopOnce, 1)
+				.play();
+			action.paused = true;
+			return action;
+		};
+		this.action = start(parts?.face ?? clip);
+		this.body = start(parts?.body);
+	}
+	private separate(profile: Profile) {
+		const split = new Map<
+			T.AnimationClip,
+			{ face: T.AnimationClip; body: T.AnimationClip }
+		>();
+		if (!profile.expressionNodes) return split;
+		const indices = new Set(profile.expressionNodes);
+		const faceNames = new Set<string>();
+		this.gltf.scene.traverse((node) => {
+			const id = this.gltf.parser.associations.get(node)?.nodes;
+			if (id !== undefined && indices.delete(id))
+				faceNames.add(node.name || node.uuid);
+		});
+		if (indices.size) throw Error("表情のノードが一致しません。");
+		for (const clip of this.clips) {
+			const face: T.KeyframeTrack[] = [],
+				body: T.KeyframeTrack[] = [];
+			for (const track of clip.tracks) {
+				const { nodeName } = T.PropertyBinding.parseTrackName(track.name);
+				(faceNames.has(nodeName) ? face : body).push(track);
+			}
+			if (face.length && body.length)
+				split.set(clip, {
+					face: new T.AnimationClip(`${clip.name}-face`, clip.duration, face),
+					body: new T.AnimationClip(`${clip.name}-body`, clip.duration, body),
+				});
+		}
+		return split;
+	}
 	setProfile(profile: Profile) {
 		const next = this.rig.map(profile);
 		const motions = (profile.motions ?? []).map((motion) => {
@@ -119,7 +168,16 @@ export class Playback {
 		});
 		if (new Set(motions.map((m) => m.index)).size !== motions.length)
 			throw Error("表情のクリップが重複しています。");
+		const split = this.separate(profile);
 		this.setManual(false);
+		this.finishTransition();
+		this.mixer.stopAllAction();
+		for (const pair of this.split.values()) {
+			this.mixer.uncacheClip(pair.face);
+			this.mixer.uncacheClip(pair.body);
+		}
+		this.split = split;
+		this.startLayers(this.clips[this.index]);
 		this.controls = next;
 		this.profile = profile;
 		this.motions = motions;
@@ -158,10 +216,26 @@ export class Playback {
 		const clips = [previous, next];
 		if (this.transition) clips.push(this.transition.getClip());
 		const pose = freezePose(this.gltf.scene, clips);
+		const fromIdle = !!this.idle && this.motion === this.idle;
 		const { loop, speed } = this;
 		this.select(index);
 		this.loop = loop;
 		this.speed = speed;
+		// Keep the incoming trajectory at authored speed. Fade only the
+		// difference from idle, rather than multiplying its initial acceleration.
+		if (fromIdle && this.body) {
+			const names = new Set(this.body.getClip().tracks.map((t) => t.name));
+			const offset = new T.AnimationClip(
+				"idle offset",
+				1,
+				pose.tracks.filter((t) => names.has(t.name)),
+			);
+			pose.tracks = pose.tracks.filter((t) => !names.has(t.name));
+			const reference = freezePose(this.gltf.scene, [offset]);
+			T.AnimationUtils.makeClipAdditive(offset, 0, reference);
+			this.offset = this.mixer.clipAction(offset).play();
+			this.offset.paused = true;
+		}
 		this.transition = this.mixer.clipAction(pose).play();
 		this.transition.paused = true;
 		this.sample(0);
@@ -183,7 +257,30 @@ export class Playback {
 		this.sample(this.time);
 	}
 
+	get hasGesture() {
+		return !!this.body && !!this.motion && this.motion !== this.idle;
+	}
+	get gesture() {
+		return this.gestureStrength;
+	}
+	setGesture(value: number) {
+		if (!this.hasGesture || !Number.isFinite(value) || this.manual) return;
+		this.gestureStrength = T.MathUtils.clamp(value, 0, 1);
+		this.sample(this.time);
+	}
+	get transitionSeconds() {
+		return this.fadeSeconds;
+	}
+	setTransitionSeconds(seconds: number) {
+		if (!Number.isFinite(seconds)) return;
+		this.fadeSeconds = T.MathUtils.clamp(seconds, 0, 1);
+	}
 	private finishTransition() {
+		if (this.offset) {
+			this.offset.stop();
+			this.mixer.uncacheClip(this.offset.getClip());
+			this.offset = undefined;
+		}
 		if (!this.transition) return;
 		this.transition.stop();
 		this.mixer.uncacheClip(this.transition.getClip());
@@ -193,12 +290,18 @@ export class Playback {
 	private sample(time: number) {
 		this.time = T.MathUtils.clamp(time, 0, this.duration);
 		if (!this.action) return;
-		const fade = Math.min(0.5, this.duration);
+		const fade = Math.min(this.fadeSeconds, this.duration);
 		if (this.time >= fade) this.finishTransition();
 		const weight = this.transition
 			? (1 - Math.cos((Math.PI * this.time) / fade)) / 2
 			: 1;
 		this.transition?.setEffectiveWeight(1 - weight);
+		this.offset?.setEffectiveWeight(1 - weight);
+		if (this.body) {
+			const strength = this.hasGesture ? this.gestureStrength : this.intensity;
+			this.body.setEffectiveWeight((this.offset ? 1 : weight) * strength);
+			this.body.time = this.time;
+		}
 		this.action.setEffectiveWeight(weight * this.intensity);
 		this.action.time = this.time;
 		this.mixer.update(0);
