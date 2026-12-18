@@ -1,20 +1,20 @@
-# Midnight 全身版 r28
+# Midnight 全身版 r28 の制作記録
 
-Forma Studio の「アニメーション」から [Midnight-r28-Full.glb](../Midnight-r28-Full.glb) を開く。最初は靴まで映る。「上半身」で袖や手元に、「胸上」で襟元に寄れる。表情と身振りを含む 30 本のクリップを再生できる。テクスチャーと操作の対応表は GLB に含まれる。[操作方法](../../../docs/animation-mode.md#midnight-の表情と腕の動き)も参照。
+現行の作例は [Midnight 全身版 r46](../Midnight-r46-Idle.glb)。Forma Studio の「アニメーション」で開くと最初は靴まで映る。「上半身」で袖や手元に、「胸上」で襟元に寄れる。テクスチャーと操作の対応表は GLB に含まれる。[操作方法](../../../docs/animation-mode.md#midnight-の表情と腕の動き)も参照。
 
 [全身版の Forma 原稿](../../midnight-r28.forma) では 149 部品を編集できる。上着の襟と腰の絞り、ベスト、袖、スラックス、靴紐と靴底を含む革靴を造形した。脚は左右それぞれに太もも、すね、足、つま先のボーンを持つ。動きは両足を床につけた立ち姿で、歩行は収録していない。
 
-r28 では原画の正面と横顔、斜めの顔を参照し、目元、鼻、口元、下顎と耳を作り直した。顎の下から首にかけての輪郭と襟の高さも調整した。前の顔は [r20 の GLB](../Midnight-r20-Full.glb) と [Forma 原稿](../../midnight-r20.forma) で確認できる。
+r28 では原画の正面と横顔、斜めの顔を参照し、目元、鼻、口元、下顎と耳を作り直した。顎の下から首にかけての輪郭と襟の高さも調整した。前の顔は [r20 の Forma 原稿](../../midnight-r20.forma) で確認できる。
 
 r20 は静止版と動作版の両方で、手首から指先までの皮膚を左右それぞれ一続きにした。静止版では原稿の各指の断面を編集してから、手全体を再生成できる。動作版は関節に沿うように面を配置し、指ごとに曲がる方向を調整した。爪と指の輪郭は静止版と少し異なる。横顔の顎先と顎下も整え、ネクタイは織り目を残して光沢を抑えた。
 
-調整前の全身版は [r12 の GLB](../Midnight-r12-Full.glb) と [Forma 原稿](../../midnight-r12.forma)、[r9 の GLB](../Midnight-r9-Full.glb) と [Forma 原稿](../../midnight-full.forma) を参照。上半身版は [r8](../Midnight-r8-Expressions.glb) と [r7](../Midnight-r7-Expressions.glb) を開いて比較できる。
+調整前の全身版の Forma 原稿は [r12](../../midnight-r12.forma) と [r9](../../midnight-full.forma) を参照。
 
-「基本動作」→「挨拶」で右手を振り、「感情」→「感心」で腕を組んでうなずく。「発話を試す」で口の開閉を確認できる。
+r28 の「基本動作」の「挨拶」では右手を振り、「感情」の「感心」では腕を組んでうなずく。「発話を試す」には口の開閉を収録した。
 
 ![「ネイビーの三つ揃い」の挨拶を再生した画面。右側で動作を選択し、下のタイムラインで再生位置を調整できる](../../../docs/midnight.png)
 
-[上半身版の Forma 原稿](../../midnight.forma) では 141 部品の形状を編集できる。画像やボーンは GLB 側に保存している。[上半身版の基本リグ](../Midnight-r7.glb) では、胸・首・頭の 3 本のボーンとまぶたの動きを 1 秒で確認できる。
+[上半身版の Forma 原稿](../../midnight.forma) では 141 部品の形状を編集できる。r7 の上半身版 GLB の基本リグには、画像、胸・首・頭の 3 本のボーンと、1 秒のまぶたの動きを収録した。
 
 ## 動きを見比べる
 
@@ -31,14 +31,14 @@ r20 は静止版と動作版の両方で、手首から指先までの皮膚を�
 
 ## 手元での再生成
 
-プロジェクト直下から実行する。各版のスカルプトとリグに合わせて顔の変形・肩・肘・手首の位置を決めているため、元の GLB の SHA-256 を照合する。隣の Eumenes チェックアウトは変換時にだけ読み取る。
+元の r28 基本リグを手元に用意し、プロジェクト直下から実行する。各版のスカルプトとリグに合わせて顔の変形・肩・肘・手首の位置を決めているため、元の GLB の SHA-256 を照合する。隣の Eumenes チェックアウトは変換時にだけ読み取る。
 
 ```sh
 bun examples/animation/expressions/bake.ts \
-  examples/animation/Midnight-r28-rig.glb ../eumenes out/tailor/Presets --presets-only
+  out/Midnight-r28-rig.glb ../eumenes out/tailor/Presets --presets-only
 ```
 
-公開版では `--presets-only` を指定し、外部の Live2D モデルやモーションファイルを読み込まずに生成する。手元で Eumenes の設定にあるモーション曲線も使う場合は、このオプションを外す。指定したフォルダに GLB と外付けの `.controls.json` を出力する。調整前の全身版 r20 は `examples/animation/Midnight-r20-rig.glb`、r12 は `examples/animation/Midnight-r12-rig.glb`、r9 は `examples/animation/Midnight-full-rig.glb`、上半身版 r8 は `examples/animation/Midnight-r7.glb` を入力にする。
+公開版では `--presets-only` を指定し、外部の Live2D モデルやモーションファイルを読み込まずに生成する。手元で Eumenes の設定にあるモーション曲線も使う場合は、このオプションを外す。指定したフォルダに GLB と外付けの `.controls.json` を出力する。従来版を再生成する場合は、版に対応する元のリグを入力にする。
 
 通常の再生には、見本をビルドに含める操作は不要。自分の保存版と動きを結び付ける場合は[ローカルの動きの見本](../../../docs/animation-mode.md#ローカルの動きの見本)を参照。
 

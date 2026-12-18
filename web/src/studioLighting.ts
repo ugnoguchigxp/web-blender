@@ -1,5 +1,6 @@
 import * as T from "three";
 import { RectAreaLightUniformsLib } from "three/examples/jsm/lights/RectAreaLightUniformsLib.js";
+import { shadeVertexOcclusion } from "./avatar-occlusion";
 
 export const studioBackground = 0x4b5f82;
 
@@ -33,6 +34,14 @@ const grade: T.Material["onBeforeCompile"] = (shader) => {
  gl_FragColor.rgb = pow(max(vec3(0.0),gl_FragColor.rgb),contrast);
 #endif`,
 		);
+};
+
+const gradeWithVertexOcclusion: T.Material["onBeforeCompile"] = (
+	shader,
+	renderer,
+) => {
+	shadeVertexOcclusion(shader, renderer);
+	grade(shader, renderer);
 };
 
 export function hasColorMap(root: T.Object3D) {
@@ -133,8 +142,10 @@ export function createStudioLighting(
 					m.map.anisotropy = limit;
 					m.map.needsUpdate = true;
 				}
-				if (m.onBeforeCompile !== grade) {
-					m.onBeforeCompile = grade;
+				const before = m.onBeforeCompile;
+				if (before !== grade && before !== gradeWithVertexOcclusion) {
+					m.onBeforeCompile =
+						before === shadeVertexOcclusion ? gradeWithVertexOcclusion : grade;
 					m.needsUpdate = true;
 				}
 			}

@@ -1,6 +1,9 @@
 import { Matrix4, Quaternion, Vector3 } from "three";
+import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
 import type { Vec } from "../../../shared/schemas/scene";
 import { StudioError } from "./document";
+
+await MeshoptDecoder.ready;
 
 export type PartMesh = {
 	position: Vec;
@@ -20,7 +23,8 @@ type Glb = {
 		rotation?: [number, number, number, number];
 		scale?: Vec;
 	}[];
-	scene: number;
+	scene?: number;
+	extensionsRequired?: string[];
 	scenes: { nodes: number[] }[];
 	meshes: {
 		primitives: {
@@ -38,13 +42,50 @@ type Glb = {
 		count: number;
 		type: string;
 	}[];
-	bufferViews: {
-		buffer: number;
-		byteOffset?: number;
-		byteLength: number;
-		byteStride?: number;
-	}[];
+	bufferViews: BufferView[];
 };
+
+type BufferView = {
+	buffer: number;
+	byteOffset?: number;
+	byteLength: number;
+	byteStride?: number;
+	extensions?: Partial<
+		Record<"EXT_meshopt_compression" | "KHR_meshopt_compression", Compression>
+	>;
+};
+type Compression = {
+	buffer: number;
+	byteOffset?: number;
+	byteLength: number;
+	byteStride: number;
+	count: number;
+	mode: string;
+	filter?: string;
+};
+
+// These extensions can be measured from the base mesh without rendering.
+const measurableExtensions = new Set([
+	"EXT_meshopt_compression",
+	"KHR_meshopt_compression",
+	"KHR_mesh_quantization",
+	"EXT_materials_bump",
+	"EXT_texture_webp",
+	"EXT_texture_avif",
+	"KHR_texture_transform",
+	"KHR_lights_punctual",
+	"KHR_materials_unlit",
+	"KHR_materials_anisotropy",
+	"KHR_materials_clearcoat",
+	"KHR_materials_dispersion",
+	"KHR_materials_emissive_strength",
+	"KHR_materials_ior",
+	"KHR_materials_iridescence",
+	"KHR_materials_sheen",
+	"KHR_materials_specular",
+	"KHR_materials_transmission",
+	"KHR_materials_volume",
+]);
 
 const invalid = () => new StudioError("部品のメッシュを照合できません");
 const units = (n: number) => Math.round(n * 100_000) / 100_000;
@@ -69,7 +110,7 @@ export function sameShape(before: PartMesh, after: PartMesh) {
 	});
 }
 
-// Sculta's scene GLB uses embedded buffers and Y-up metres.
+// Sculta exports and animated snapshots use embedded buffers and Y-up metres.
 export function meshes(
 	bytes: Uint8Array,
 	triangles?: (
@@ -90,19 +131,86 @@ export function meshes(
 	const model: Glb = JSON.parse(
 		new TextDecoder().decode(bytes.subarray(20, jsonEnd)),
 	);
-	const binaryStart = jsonEnd + 8;
-	const data = new DataView(
-		bytes.buffer,
-		bytes.byteOffset + binaryStart,
-		view.getUint32(jsonEnd, true),
+	const unsupported = model.extensionsRequired?.filter(
+		(name) => !measurableExtensions.has(name),
 	);
+	if (unsupported?.length)
+		throw new StudioError(
+			`形状計測に未対応の GLB 必須拡張です（${unsupported.join("、")}）。`,
+		);
+	const binaryStart = jsonEnd + 8;
+	const binaryEnd = binaryStart + view.getUint32(jsonEnd, true);
+	if (binaryEnd > bytes.byteLength) throw invalid();
+	const binary = bytes.subarray(binaryStart, binaryEnd);
+	const views = new Map<number, DataView>();
+
+	function embedded(buffer: number, start: number, length: number) {
+		if (
+			buffer !== 0 ||
+			!Number.isSafeInteger(start) ||
+			!Number.isSafeInteger(length) ||
+			start < 0 ||
+			length < 0 ||
+			start + length > binary.byteLength
+		)
+			throw invalid();
+		return binary.subarray(start, start + length);
+	}
+
+	function bufferView(index: number, buffer: BufferView) {
+		const cached = views.get(index);
+		if (cached) return cached;
+		const compression =
+			buffer.extensions?.KHR_meshopt_compression ??
+			buffer.extensions?.EXT_meshopt_compression;
+		let raw: Uint8Array;
+		if (compression) {
+			const { count, byteStride, mode, filter } = compression;
+			const source = embedded(
+				compression.buffer,
+				compression.byteOffset ?? 0,
+				compression.byteLength,
+			);
+			try {
+				if (
+					!Number.isSafeInteger(count) ||
+					!Number.isSafeInteger(byteStride) ||
+					count < 1 ||
+					byteStride < 1 ||
+					count * byteStride !== buffer.byteLength ||
+					!MeshoptDecoder.supported
+				)
+					throw Error();
+				raw = new Uint8Array(buffer.byteLength);
+				MeshoptDecoder.decodeGltfBuffer(
+					raw,
+					count,
+					byteStride,
+					source,
+					mode,
+					filter,
+				);
+			} catch {
+				throw new StudioError("GLB の meshopt 圧縮データを展開できません。");
+			}
+		} else {
+			raw = embedded(buffer.buffer, buffer.byteOffset ?? 0, buffer.byteLength);
+		}
+		const data = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+		views.set(index, data);
+		return data;
+	}
 
 	function accessor(index: number) {
 		const access = model.accessors[index];
 		const buffer = access && model.bufferViews[access.bufferView];
-		if (!access || !buffer || buffer.buffer !== 0) throw invalid();
-		const offset = (buffer.byteOffset ?? 0) + (access.byteOffset ?? 0);
-		return { access, buffer, offset };
+		if (!access || !buffer) throw invalid();
+		return {
+			access,
+			buffer,
+			offset: access.byteOffset ?? 0,
+			data: bufferView(access.bufferView, buffer),
+		};
 	}
 
 	const result = new Map<string, PartMesh>();
@@ -128,13 +236,12 @@ export function meshes(
 			for (const primitive of mesh.primitives) {
 				const index = primitive.attributes.POSITION;
 				if (index === undefined) throw invalid();
-				const { access, buffer, offset } = accessor(index);
-				if (
-					access.type !== "VEC3" ||
-					access.componentType !== 5126 ||
-					access.count < 1
-				)
-					throw invalid();
+				const { access, buffer, offset, data } = accessor(index);
+				if (access.componentType !== 5126)
+					throw new StudioError(
+						"形状計測には32ビット浮動小数点の POSITION が必要です。",
+					);
+				if (access.type !== "VEC3" || access.count < 1) throw invalid();
 				const positions = new Float64Array(access.count * 3);
 				for (let i = 0; i < access.count; i++) {
 					const start = offset + i * (buffer.byteStride ?? 12);
@@ -168,10 +275,10 @@ export function meshes(
 								source.offset + j * (source.buffer.byteStride ?? size);
 							value =
 								size === 4
-									? data.getUint32(start, true)
+									? source.data.getUint32(start, true)
 									: size === 2
-										? data.getUint16(start, true)
-										: data.getUint8(start);
+										? source.data.getUint16(start, true)
+										: source.data.getUint8(start);
 						}
 						if (value >= access.count) throw invalid();
 						indices[j] = value;
@@ -214,7 +321,7 @@ export function meshes(
 					if (semantic === "POSITION" || index === undefined) continue;
 					// UVs and tangents added during texturing describe the material.
 					if (texture && /^(TANGENT|TEXCOORD_[01])$/.test(semantic)) continue;
-					const { access, buffer, offset } = accessor(index);
+					const { access, data, offset } = accessor(index);
 					hash.update(
 						JSON.stringify([
 							semantic,
@@ -227,7 +334,7 @@ export function meshes(
 						new Uint8Array(
 							data.buffer,
 							data.byteOffset + offset,
-							buffer.byteLength - (access.byteOffset ?? 0),
+							data.byteLength - offset,
 						),
 					);
 				}
@@ -253,7 +360,7 @@ export function meshes(
 		}
 		for (const child of node.children ?? []) visit(child, matrix);
 	}
-	for (const root of model.scenes[model.scene]?.nodes ?? [])
+	for (const root of model.scenes[model.scene ?? 0]?.nodes ?? [])
 		visit(root, new Matrix4());
 	return result;
 }

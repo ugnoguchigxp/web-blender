@@ -129,6 +129,22 @@ test("invalid or externally referenced files are rejected before playback", asyn
 	await expect(sample({ external: true })).rejects.toThrow("外部参照");
 });
 
+test("missing required GLB extensions have a readable error", async () => {
+	for (const name of [
+		"VENDOR_unknown",
+		"KHR_draco_mesh_compression",
+		"KHR_texture_basisu",
+	]) {
+		await expect(
+			sample({ extension: { name, required: true } }),
+		).rejects.toThrow(`未対応の拡張が必要です（${name}）`);
+	}
+	const { player } = await sample({
+		extension: { name: "VENDOR_unknown", required: false },
+	});
+	expect(player.clips).toHaveLength(2);
+});
+
 test("an optional local example reconstructs the same GLB and detects modified data", async () => {
 	const { packExample } = await import("../examples/animation/prepare");
 	const { unpackExample } = await import("../web/src/animation/example");

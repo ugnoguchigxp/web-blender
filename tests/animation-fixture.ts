@@ -8,12 +8,14 @@ export function animationFixture({
 	morph = true,
 	external = false,
 	controls,
+	extension,
 }: {
 	animate?: boolean;
 	color?: boolean;
 	morph?: boolean;
 	external?: boolean;
 	controls?: unknown;
+	extension?: { name: string; required: boolean };
 } = {}) {
 	const arrays = [
 		[-1, -1, 0, 1, -1, 0, 0, 1, 0],
@@ -38,6 +40,8 @@ export function animationFixture({
 	];
 	const json = JSON.stringify({
 		asset: { version: "2.0" },
+		extensionsUsed: extension ? [extension.name] : undefined,
+		extensionsRequired: extension?.required ? [extension.name] : undefined,
 		extras: controls ? { formaControls: controls } : undefined,
 		scene: 0,
 		scenes: [{ nodes: [0] }],

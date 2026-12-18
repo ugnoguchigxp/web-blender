@@ -102,8 +102,8 @@ Forma Studio を起動し、[MCP の設定例](docs/eumenes.md#外部エージ�
 | [スマホスタンド](examples/stand.forma) | パラメータの変更、部品間の接触と角度の検査 | [検査条件](examples/stand.json) · [四面図](docs/stand.png) · [GLB](docs/stand.glb) |
 | [穴あきプレート](examples/plate.forma) | 4 か所の穴あけと断面の確認 | [Forma の加工例](docs/forma.md#手元の作例) |
 | [トレー](examples/tray.forma) | 角の面取り、肉厚を指定した中空化 | [FDM 検査設定](examples/fdm.json) |
-| [ネイビーの三つ揃い・全身](examples/midnight-r28.forma) | スーツと革靴の造形、立ち姿での表情と身振り | [全身版 GLB](examples/animation/Midnight-r28-Full.glb) · [画面と操作例](examples/animation/expressions/README.md) |
-| [ネイビーの三つ揃い・上半身](examples/midnight.forma) | 人物モデルの表情と身振りの再生 | [アニメーション付き GLB](examples/animation/Midnight-r8-Expressions.glb) · [画面と操作例](examples/animation/expressions/README.md) |
+| [ネイビーの三つ揃い・全身](examples/midnight-r28.forma) | スーツと革靴の造形、立ち姿での表情と身振り | [全身版 r46 GLB](examples/animation/Midnight-r46-Idle.glb) · [アニメーションの操作](docs/animation-mode.md#ai-maid-san-と-midnight-の-10-本版) |
+| [ネイビーの三つ揃い・上半身](examples/midnight.forma) | 上着や顔の部品の造形 | [制作記録](examples/animation/expressions/README.md) |
 
 ## 保存先と接続範囲
 
