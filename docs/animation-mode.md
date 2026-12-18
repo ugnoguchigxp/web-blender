@@ -20,7 +20,9 @@
 
 ## AI Maid-san と Midnight の 10 本版
 
-[AI Maid-san V12](../examples/animation/AI-Maid-san-V12.glb) または [Midnight 全身版 r46](../examples/animation/Midnight-r46-Idle.glb) をダウンロードし、「手元の GLB を開く」で選ぶ。どちらも 15 秒の待機ループを含み、テクスチャと操作の対応表を内蔵している。2026-12-18 からは Eumenes に置いているものと同じファイルで、服の重なりの陰（AO）を頂点色に焼き込み、meshopt で詰めてある（17.5MB と 26.7MB）。Blender など meshopt に対応しない道具では開けない。
+[AI Maid-san V12](../examples/animation/AI-Maid-san-V12.glb) または [Midnight 全身版 r46](../examples/animation/Midnight-r46-Idle.glb) をダウンロードし、「手元の GLB を開く」で選ぶ。どちらも 15 秒の待機ループを含み、テクスチャと操作の対応表を内蔵している。Eumenes 版を元に、服の重なりの陰（AO）を頂点色に焼き込み、meshopt で詰めてある（17.1 MB と 21.0 MB）。Blender など meshopt に対応しない道具では開けない。
+
+Web Blender の配布用テクスチャは、元画像の解像度と透過を保ち、非可逆 WebP の品質 70 で書き出す。
 
 「モーション」の一覧から、どちらの作品でも同じ位置のボタンで動作を選べる。各ボタンはそのキャラクターの仕草を再生する。
 
