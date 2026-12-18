@@ -181,10 +181,10 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 	return {
 		refresh,
 		frame,
-		show(player: Playback) {
+		show(player: Playback, referenceBounds?: T.Box3) {
 			const model = player.gltf.scene;
 			model.updateMatrixWorld(true);
-			const bounds = new T.Box3().setFromObject(model);
+			const bounds = referenceBounds ?? new T.Box3().setFromObject(model);
 			const extent = bounds.getSize(new T.Vector3()).length();
 			if (!extent || !Number.isFinite(extent))
 				throw Error("表示できる形状がありません。別の GLB を選んでください。");
@@ -236,6 +236,7 @@ export function animationStage(canvas: HTMLCanvasElement, change: () => void) {
 			else if (player.controls.some((c) => c.id === "ElbowR")) frame("upper");
 			else frame(profile?.focus ? "bust" : "full");
 			refresh();
+			return bounds;
 		},
 		dispose() {
 			disposed = true;

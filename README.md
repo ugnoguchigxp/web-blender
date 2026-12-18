@@ -53,6 +53,16 @@ bun run wb check examples/stand.forma --expect examples/stand.json
 
 台座が 90 × 70 × 6 mm か、背板と受けがそれぞれ台座に接触しているか、背板が 15° 傾いているかを調べます。[4 件の検査条件](examples/stand.json)に対する結果は JSON の `report.checks` に出ます。
 
+### Blender のモデルを配布用 GLB にする
+
+Blender で保存した `.blend` または未圧縮の `.glb` から、meshopt と非可逆 WebP 品質70を使った配布用 GLB を作れます。
+
+```sh
+bun run glb:pack avatar.blend --out out/avatar.glb --preview
+```
+
+`.blend` を入力するときは Blender を用意します。コマンドは形状・骨格・モーション・画像を照合してから出力します。`--preview` を付けると Chromium で前後を描画し、`out/avatar-preview.png` に並べます。初回は `bun x playwright install chromium` でプレビュー用の Chromium を用意します。サーバーの起動は不要です。[対応表・AO 焼き込みなどのオプション](docs/animation-mode.md#blender-の原本から配布用-glb-を作る)
+
 ### ブラウザと同じモデルを編集する
 
 `bun run dev` の実行中に別のターミナルを開き、リポジトリのルートで作品名、現在の版番号 `revision`、パラメータ `params` を確認します。

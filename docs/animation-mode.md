@@ -36,6 +36,22 @@ Web Blender の配布用テクスチャは、元画像の解像度と透過を�
 
 「考え中・好奇心」では AI Maid-san は顎に指を添え、Midnight は腕を組む。「興味」はどちらも独立した動作。旧版や手元の GLB を開いた場合は、そのファイルの対応表にある動作をすべて表示する。
 
+## Blender の原本から配布用 GLB を作る
+
+.blend を保存し、プロジェクト直下で実行する。Blender が PATH にない場合は `--blender` で実行ファイルを指定する。未圧縮の `.glb` も入力にできる。
+
+```sh
+bun run glb:pack avatar.blend --out out/avatar.glb --preview
+```
+
+このコマンドは Blender のバックグラウンド書き出しで画像・骨格・モーフ・アニメーションを埋め込み、基本法線を正規化16ビットにして meshopt で圧縮する。頂点位置と表情差分は Float32 のまま一定の刻みにそろえる。色テクスチャは解像度と透過を保って非可逆 WebP 品質70にする。法線マップなどのデータ画像と、入力に内蔵済みの WebP は元の画像を使う。圧縮後の形状・スキン・モーション・画像を照合してから配布 GLB を書き出す。既に meshopt で圧縮したファイルから更新するときは、Blender の原本か未圧縮 GLB を入力に使う。
+
+`--preview` を付けると、Chromium で圧縮前後を同じ姿勢・照明・画角で描画し、出力 GLB の隣に `avatar-preview.png` を作る。初回に Chromium が未導入なら `bun x playwright install chromium` を実行する。サーバーの起動は不要。
+
+- `--controls avatar.controls.json` は[操作の対応表](#live2d-の入力と-glb-の対応)を埋め込む。回転・モーフの対象は `name` で指定でき、`targetName` がある場合はシェイプキー名から番号を取得する。負方向のキーを名前で指定するには `negativeTargetName` を使う。`expressionNodes` にはノード名も使える。
+- Blender 側で NLA トラックを個別のクリップとして出力するには `--animation-mode NLA_TRACKS` を付ける。既定は `ACTIONS`。
+- 作品固有の AO 焼き込みには `--ao-script bake-avatar.py` を付ける。指定したスクリプトに未圧縮 GLB と焼き込み版の出力先を渡してから圧縮する。
+
 ## Midnight の表情と腕の動き
 
 Midnight の[全身版 r46](../examples/animation/Midnight-r46-Idle.glb) は靴まで含めて表示する。「上半身」「胸上」「顔」で身振りや表情に寄れる。左右の脚には太もも、すね、足、つま先のボーンがある。
