@@ -20,9 +20,9 @@
 
 ## AI Maid-san と Midnight の動き
 
-[AI Maid-san r54](../examples/animation/AI-Maid-san.glb)（11.54 MB）または [Midnight 全身版 r46](../examples/animation/Midnight-r46-Idle.glb)（21.0 MB）をダウンロードし、「手元の GLB を開く」で選ぶ。どちらも 15 秒の待機ループと操作の対応表を内蔵し、meshopt 圧縮に対応したビューアで開ける。
+[AI Maid-san r55](../examples/animation/AI-Maid-san.glb)（11.62 MB）または [Midnight 全身版 r46](../examples/animation/Midnight-r46-Idle.glb)（21.0 MB）をダウンロードし、「手元の GLB を開く」で選ぶ。どちらも 15 秒の待機ループと操作の対応表を内蔵し、meshopt 圧縮に対応したビューアで開ける。
 
-AI Maid-san は Eumenes と同じ [モデル（MIT ライセンス）](../examples/animation/Eumenes-LICENSE.txt) を使用。「全体」で「ループ」をオンにし、モーション一覧の「歩き」（左右で約 1.33 秒）と「走り」（約 0.83 秒）を切り替えると、腕振りや裾、背中のリボン、頭の動きに少し遅れて揺れるアホ毛を見比べられる。体の動作 12 本に加えて、表情と口形を確認する 26 本を収録している。髪や肌の色は頂点色で表現している。
+AI Maid-san は Eumenes と同じ [モデル（MIT ライセンス）](../examples/animation/Eumenes-LICENSE.txt) を使用。「全体」で「ループ」をオンにし、モーション一覧の「歩き」（左右で約 1.33 秒）と「走り」（約 0.83 秒）を切り替えると、腕振りや裾、背中のリボン、頭の動きに少し遅れて揺れるアホ毛を見比べられる。体の動作 12 本に加えて、表情と口形を確認する 26 本を収録している。襟足のピンクの髪は左右それぞれ三束に分かれている。髪や肌の色は頂点色で表現している。
 
 Midnight の配布用テクスチャは、元画像の解像度と透過を保ち、非可逆 WebP の品質 70 で書き出す。
 
